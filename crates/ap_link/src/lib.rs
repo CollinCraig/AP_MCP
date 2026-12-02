@@ -2,12 +2,16 @@
 //! MAVLink link handling for AP_MCP: opens serial/UDP/TCP connections,
 //! discovers vehicles via HEARTBEAT and tracks their latest telemetry.
 
+mod metadata;
 mod modes;
+
+pub use metadata::{Metadata, ParamMeta};
 
 #[allow(deprecated)]
 use mavlink::dialects::ardupilotmega::{
-    MavAutopilot, MavComponent, MavDataStream, MavMessage, MavModeFlag, MavState, MavType,
-    HEARTBEAT_DATA, REQUEST_DATA_STREAM_DATA,
+    MavAutopilot, MavComponent, MavDataStream, MavMessage, MavModeFlag, MavParamType, MavState,
+    MavType, HEARTBEAT_DATA, PARAM_REQUEST_LIST_DATA, PARAM_REQUEST_READ_DATA, PARAM_SET_DATA,
+    REQUEST_DATA_STREAM_DATA,
 };
 use mavlink::{MavConnection, MavHeader};
 use serde::Serialize;
@@ -25,6 +29,12 @@ pub enum LinkError {
     /// No link with that id.
     #[error("no link with id {0}")]
     NoSuchLink(u32),
+    /// Sending a message failed.
+    #[error("send failed: {0}")]
+    Send(String),
+    /// A request could not be matched to a vehicle or parameter.
+    #[error("{0}")]
+    Request(String),
 }
 
 /// A serial port found on this machine.
@@ -199,6 +209,53 @@ struct TrackedNode {
 struct State {
     vehicles: HashMap<(u32, u8), Tracked>,
     nodes: HashMap<(u32, u8, u8), TrackedNode>,
+    params: HashMap<(u32, u8), ParamTable>,
+}
+
+/// One parameter as last reported by the vehicle.
+#[derive(Debug, Clone, Serialize)]
+pub struct ParamValue {
+    /// Parameter name.
+    pub name: String,
+    /// Current value (MAVLink carries all parameters as floats).
+    pub value: f32,
+    /// MAV_PARAM_TYPE, e.g. MAV_PARAM_TYPE_INT8.
+    pub param_type: String,
+    /// Index in the vehicle's parameter list.
+    pub index: u16,
+}
+
+struct ParamEntry {
+    pv: ParamValue,
+    ty: MavParamType,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct ParamTable {
+    values: HashMap<String, ParamEntry>,
+    count: u16,
+    seq: u64,
+}
+
+/// Progress of a full parameter download.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ParamProgress {
+    /// Parameters received so far.
+    pub received: usize,
+    /// Total the vehicle reported (0 if unknown yet).
+    pub total: u16,
+}
+
+/// Identifies one vehicle's autopilot for sending requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VehicleRef {
+    /// Link the vehicle is on.
+    pub link_id: u32,
+    /// MAVLink system id.
+    pub system_id: u8,
+    /// MAVLink component id of the autopilot.
+    pub component_id: u8,
 }
 
 type Vehicles = Arc<Mutex<State>>;
@@ -219,6 +276,7 @@ fn classify(t: MavType, autopilot: MavAutopilot) -> &'static str {
 struct Link {
     address: String,
     stop: Arc<AtomicBool>,
+    conn: Arc<dyn MavConnection<MavMessage> + Send + Sync>,
 }
 
 impl Drop for Link {
@@ -299,6 +357,7 @@ impl Hub {
                 Link {
                     address: address.to_string(),
                     stop: stop.clone(),
+                    conn: conn.clone(),
                 },
             );
             id
@@ -320,6 +379,7 @@ impl Hub {
             let mut st = self.vehicles.lock().unwrap();
             st.vehicles.retain(|(l, _), _| *l != id);
             st.nodes.retain(|(l, _, _), _| *l != id);
+            st.params.retain(|(l, _), _| *l != id);
         }
         Ok(())
     }
@@ -339,6 +399,159 @@ impl Hub {
             .collect();
         v.sort_by_key(|l| l.id);
         v
+    }
+
+    /// Sends a message on a link, using our configured identity.
+    pub fn send(&self, link_id: u32, msg: &MavMessage) -> Result<(), LinkError> {
+        let conn = self
+            .inner
+            .lock()
+            .unwrap()
+            .links
+            .get(&link_id)
+            .ok_or(LinkError::NoSuchLink(link_id))?
+            .conn
+            .clone();
+        conn.send(&gcs_header(self.identity), msg)
+            .map(|_| ())
+            .map_err(|e| LinkError::Send(e.to_string()))
+    }
+
+    /// Picks a vehicle: the one with `system_id`, or the only one connected.
+    pub fn vehicle_ref(&self, system_id: Option<u8>) -> Result<VehicleRef, LinkError> {
+        let vs = self.vehicles();
+        let v = match system_id {
+            Some(id) => vs
+                .iter()
+                .find(|v| v.system_id == id)
+                .ok_or_else(|| LinkError::Request(format!("no vehicle with system_id {id}")))?,
+            None if vs.len() == 1 => &vs[0],
+            None if vs.is_empty() => {
+                return Err(LinkError::Request(
+                    "no vehicles found; use connect first and wait for a heartbeat".into(),
+                ))
+            }
+            None => {
+                return Err(LinkError::Request(
+                    "multiple vehicles; specify system_id".into(),
+                ))
+            }
+        };
+        Ok(VehicleRef {
+            link_id: v.link_id,
+            system_id: v.system_id,
+            component_id: v.component_id,
+        })
+    }
+
+    /// Asks the vehicle to send its whole parameter list. Clears the cached
+    /// table first so `param_progress` is meaningful.
+    pub fn param_request_list(&self, v: VehicleRef) -> Result<(), LinkError> {
+        self.vehicles
+            .lock()
+            .unwrap()
+            .params
+            .remove(&(v.link_id, v.system_id));
+        self.send(
+            v.link_id,
+            &MavMessage::PARAM_REQUEST_LIST(PARAM_REQUEST_LIST_DATA {
+                target_system: v.system_id,
+                target_component: v.component_id,
+            }),
+        )
+    }
+
+    /// Asks the vehicle to send one parameter by name.
+    pub fn param_request_read(&self, v: VehicleRef, name: &str) -> Result<(), LinkError> {
+        self.send(
+            v.link_id,
+            &MavMessage::PARAM_REQUEST_READ(PARAM_REQUEST_READ_DATA {
+                param_index: -1,
+                target_system: v.system_id,
+                target_component: v.component_id,
+                param_id: name.into(),
+            }),
+        )
+    }
+
+    /// Sets a parameter. The parameter must already be in the cache so its
+    /// type is known (read it first). The vehicle confirms by sending
+    /// PARAM_VALUE, which updates the cache; compare `param_seq` before and after.
+    pub fn param_set(&self, v: VehicleRef, name: &str, value: f32) -> Result<(), LinkError> {
+        let ty = self
+            .vehicles
+            .lock()
+            .unwrap()
+            .params
+            .get(&(v.link_id, v.system_id))
+            .and_then(|t| t.values.get(name))
+            .map(|e| e.ty)
+            .ok_or_else(|| {
+                LinkError::Request(format!(
+                    "parameter {name} has not been read yet; read it first"
+                ))
+            })?;
+        self.send(
+            v.link_id,
+            &MavMessage::PARAM_SET(PARAM_SET_DATA {
+                param_value: value,
+                target_system: v.system_id,
+                target_component: v.component_id,
+                param_id: name.into(),
+                param_type: ty,
+            }),
+        )
+    }
+
+    /// Latest cached value of a parameter and the sequence number of the update
+    /// that set it (increases with every PARAM_VALUE received).
+    pub fn param(&self, v: VehicleRef, name: &str) -> Option<(ParamValue, u64)> {
+        self.vehicles
+            .lock()
+            .unwrap()
+            .params
+            .get(&(v.link_id, v.system_id))
+            .and_then(|t| t.values.get(name))
+            .map(|e| (e.pv.clone(), e.seq))
+    }
+
+    /// Sequence number of the most recent PARAM_VALUE from this vehicle.
+    pub fn param_seq(&self, v: VehicleRef) -> u64 {
+        self.vehicles
+            .lock()
+            .unwrap()
+            .params
+            .get(&(v.link_id, v.system_id))
+            .map_or(0, |t| t.seq)
+    }
+
+    /// All cached parameters, sorted by name.
+    pub fn params(&self, v: VehicleRef) -> Vec<ParamValue> {
+        let mut out: Vec<_> = self
+            .vehicles
+            .lock()
+            .unwrap()
+            .params
+            .get(&(v.link_id, v.system_id))
+            .map(|t| t.values.values().map(|e| e.pv.clone()).collect())
+            .unwrap_or_default();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// How much of the parameter list has been received.
+    pub fn param_progress(&self, v: VehicleRef) -> ParamProgress {
+        let st = self.vehicles.lock().unwrap();
+        match st.params.get(&(v.link_id, v.system_id)) {
+            Some(t) => ParamProgress {
+                received: t.values.len(),
+                total: t.count,
+            },
+            None => ParamProgress {
+                received: 0,
+                total: 0,
+            },
+        }
     }
 
     /// Returns a snapshot of all known vehicles (autopilots seen via heartbeat).
@@ -502,6 +715,32 @@ fn spawn_reader(
                 }
                 let is_vehicle = node.n.kind == "vehicle";
 
+                if let MavMessage::PARAM_VALUE(p) = &msg {
+                    if st
+                        .vehicles
+                        .get(&(link_id, sysid))
+                        .is_some_and(|t| t.v.component_id == hdr.component_id)
+                    {
+                        let name = p.param_id.to_str().unwrap_or_default().to_string();
+                        let table = st.params.entry((link_id, sysid)).or_default();
+                        table.seq += 1;
+                        table.count = p.param_count;
+                        let seq = table.seq;
+                        table.values.insert(
+                            name.clone(),
+                            ParamEntry {
+                                pv: ParamValue {
+                                    name,
+                                    value: p.param_value,
+                                    param_type: format!("{:?}", p.param_type),
+                                    index: p.param_index,
+                                },
+                                ty: p.param_type,
+                                seq,
+                            },
+                        );
+                    }
+                }
                 if let MavMessage::HEARTBEAT(h) = &msg {
                     if is_vehicle {
                         let t = st.vehicles.entry((link_id, sysid)).or_insert_with(|| {

@@ -181,3 +181,120 @@ fn multiple_nodes_on_one_link() {
     assert_eq!(r.radio.as_ref().unwrap().rssi, 150);
     assert!(r.heartbeat_age_s.is_none());
 }
+
+/// Fake autopilot that serves a tiny parameter table.
+#[test]
+fn parameter_read_set_and_list() {
+    use std::sync::{Arc, Mutex};
+
+    let port = 14996;
+    let hub = Hub::new();
+    hub.connect(&format!("udpin:127.0.0.1:{port}")).unwrap();
+
+    let fake: Arc<dyn MavConnection<MavMessage> + Send + Sync> =
+        Arc::from(mavlink::connect::<MavMessage>(&format!("udpout:127.0.0.1:{port}")).unwrap());
+    let hdr = MavHeader {
+        system_id: 1,
+        component_id: 1,
+        sequence: 0,
+    };
+    let table: Arc<Mutex<Vec<(String, f32)>>> = Arc::new(Mutex::new(vec![
+        ("WPNAV_SPEED".into(), 500.0),
+        ("FS_THR_ENABLE".into(), 1.0),
+        ("ATC_ANG_RLL_P".into(), 4.5),
+    ]));
+
+    // Heartbeats.
+    let f = fake.clone();
+    std::thread::spawn(move || loop {
+        let _ = f.send(
+            &hdr,
+            &hb(
+                MavType::MAV_TYPE_QUADROTOR,
+                MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA,
+            ),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    });
+    // Request handler.
+    let f = fake.clone();
+    let t = table.clone();
+    std::thread::spawn(move || loop {
+        let Ok((_, msg)) = f.recv() else { continue };
+        let reply = |tab: &Vec<(String, f32)>, i: usize| {
+            let (name, value) = &tab[i];
+            let _ = f.send(
+                &hdr,
+                &MavMessage::PARAM_VALUE(PARAM_VALUE_DATA {
+                    param_value: *value,
+                    param_count: tab.len() as u16,
+                    param_index: i as u16,
+                    param_id: name.as_str().into(),
+                    param_type: MavParamType::MAV_PARAM_TYPE_REAL32,
+                }),
+            );
+        };
+        let mut tab = t.lock().unwrap();
+        match msg {
+            MavMessage::PARAM_REQUEST_READ(r) => {
+                let name = r.param_id.to_str().unwrap().to_string();
+                if let Some(i) = tab.iter().position(|(n, _)| *n == name) {
+                    reply(&tab, i);
+                }
+            }
+            MavMessage::PARAM_SET(s) => {
+                let name = s.param_id.to_str().unwrap().to_string();
+                if let Some(i) = tab.iter().position(|(n, _)| *n == name) {
+                    tab[i].1 = s.param_value;
+                    reply(&tab, i);
+                }
+            }
+            MavMessage::PARAM_REQUEST_LIST(_) => {
+                for i in 0..tab.len() {
+                    reply(&tab, i);
+                }
+            }
+            _ => {}
+        }
+    });
+
+    let wait = |what: &str, mut cond: Box<dyn FnMut() -> bool>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let h = hub.clone();
+    wait("vehicle", Box::new(move || !h.vehicles().is_empty()));
+    let v = hub.vehicle_ref(None).unwrap();
+
+    // Read one.
+    hub.param_request_read(v, "WPNAV_SPEED").unwrap();
+    let (h, vv) = (hub.clone(), v);
+    wait(
+        "WPNAV_SPEED",
+        Box::new(move || h.param(vv, "WPNAV_SPEED").is_some()),
+    );
+    let (pv, seq0) = hub.param(v, "WPNAV_SPEED").unwrap();
+    assert_eq!(pv.value, 500.0);
+
+    // Setting an unread parameter is refused; setting a read one is confirmed.
+    assert!(hub.param_set(v, "ATC_ANG_RLL_P", 5.0).is_err());
+    hub.param_set(v, "WPNAV_SPEED", 600.0).unwrap();
+    let (h, vv) = (hub.clone(), v);
+    wait(
+        "set confirmation",
+        Box::new(move || h.param(vv, "WPNAV_SPEED").is_some_and(|(_, s)| s > seq0)),
+    );
+    assert_eq!(hub.param(v, "WPNAV_SPEED").unwrap().0.value, 600.0);
+
+    // Full list.
+    hub.param_request_list(v).unwrap();
+    let (h, vv) = (hub.clone(), v);
+    wait("list", Box::new(move || h.param_progress(vv).received == 3));
+    let all = hub.params(v);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].name, "ATC_ANG_RLL_P");
+    assert_eq!(hub.param_progress(v).total, 3);
+}
