@@ -17,6 +17,22 @@ cargo test
 
 Binary: `target/release/ap_mcp`. Try `ap_mcp ports` to list serial ports.
 
+## Test
+
+`cargo test` runs the local tests only (unit tests and a fake vehicle over loopback UDP).
+
+Tests against real ArduPilot SITL are marked `#[ignore]`. Build SITL for Copter
+(`./waf configure --board sitl && ./waf copter` in the ardupilot repo), then:
+
+```
+AP_SITL_COPTER=/path/to/ardupilot/build/sitl/bin/arducopter \
+AP_SITL_DEFAULTS=/path/to/ardupilot/Tools/autotest/default_params/copter.parm \
+cargo test -p ap_link --test sitl -- --ignored
+```
+
+To use an already-running SITL instead, leave `AP_SITL_COPTER` unset (default
+address `tcpout:127.0.0.1:5760`, override with `AP_SITL_ADDR`).
+
 ## Use with Claude Code
 
 ```
