@@ -147,3 +147,74 @@ fn sitl_parameter_read_set_list() {
     assert!(hub.params(v).len() > 500);
     assert_eq!(hub.param(v, "ANGLE_MAX").unwrap().0.value, new_value);
 }
+
+#[test]
+#[ignore = "needs ArduPilot SITL; flies a simulated copter (takes a few minutes)"]
+fn sitl_arm_takeoff_goto_rtl() {
+    let (_sitl, addr) = start_sitl();
+    let hub = Hub::new();
+    connect_with_retry(&hub, &addr);
+
+    let wait = |what: &str, secs: u64, cond: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    wait("vehicle", 30, &|| !hub.vehicles().is_empty());
+    let v = hub.vehicle_ref(None).unwrap();
+    let state = || hub.vehicles().remove(0);
+
+    let guided = ap_link::mode_number("MAV_TYPE_QUADROTOR", "GUIDED").unwrap();
+    let rtl = ap_link::mode_number("MAV_TYPE_QUADROTOR", "RTL").unwrap();
+    // GUIDED and arming are only accepted once the EKF has a position, which takes
+    // a while after boot, so keep asking until both hold.
+    let deadline = Instant::now() + Duration::from_secs(150);
+    while !(state().armed && state().mode == "GUIDED") {
+        assert!(
+            Instant::now() < deadline,
+            "could not arm in GUIDED: mode {}, messages {:?}",
+            state().mode,
+            hub.status_texts(v, 5)
+        );
+        if state().mode != "GUIDED" {
+            hub.set_mode(v, guided).unwrap();
+        } else {
+            hub.arm(v, true).unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    let t = hub.takeoff(v, 10.0).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while state().altitude_rel_m.unwrap_or(0.0) <= 8.0 {
+        assert!(
+            Instant::now() < deadline,
+            "no climb: ack {:?}, mode {:?}, armed {}, messages {:?}",
+            hub.command_result(v, t),
+            state().mode,
+            state().armed,
+            hub.status_texts(v, 8)
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Move about 40 m north-east and check we get there.
+    let (lat, lon) = (
+        state().latitude_deg.unwrap(),
+        state().longitude_deg.unwrap(),
+    );
+    hub.goto(v, lat + 0.0003, lon + 0.0003, 12.0).unwrap();
+    wait("goto", 60, &|| {
+        let s = state();
+        s.latitude_deg
+            .is_some_and(|l| (l - (lat + 0.0003)).abs() < 0.00005)
+            && s.longitude_deg
+                .is_some_and(|l| (l - (lon + 0.0003)).abs() < 0.00005)
+    });
+
+    hub.set_mode(v, rtl).unwrap();
+    wait("RTL", 10, &|| state().mode == "RTL");
+    wait("landing and disarm", 120, &|| !state().armed);
+}
