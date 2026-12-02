@@ -105,3 +105,45 @@ fn discovers_sitl_copter() {
     assert!((v.latitude_deg.unwrap() - -35.363261).abs() < 0.01);
     assert!(hub.nodes().iter().any(|n| n.kind == "vehicle"));
 }
+
+#[test]
+#[ignore = "needs ArduPilot SITL; see file header"]
+fn sitl_parameter_read_set_list() {
+    let (_sitl, addr) = start_sitl();
+    let hub = Hub::new();
+    connect_with_retry(&hub, &addr);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while hub.vehicles().is_empty() {
+        assert!(Instant::now() < deadline, "no vehicle");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let v = hub.vehicle_ref(None).unwrap();
+
+    let wait = |what: &str, cond: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // Read, change, confirm, restore (ANGLE_MAX exists in all Copter versions).
+    hub.param_request_read(v, "ANGLE_MAX").unwrap();
+    wait("ANGLE_MAX", &|| hub.param(v, "ANGLE_MAX").is_some());
+    let (orig, _) = hub.param(v, "ANGLE_MAX").unwrap();
+    let new_value = if orig.value == 4000.0 { 3500.0 } else { 4000.0 };
+    let before = hub.param_seq(v);
+    hub.param_set(v, "ANGLE_MAX", new_value).unwrap();
+    wait("set confirmation", &|| hub.param_seq(v) > before);
+    assert_eq!(hub.param(v, "ANGLE_MAX").unwrap().0.value, new_value);
+
+    // Whole list.
+    hub.param_request_list(v).unwrap();
+    wait("full list", &|| {
+        let p = hub.param_progress(v);
+        p.total > 0 && p.received >= p.total as usize
+    });
+    assert!(hub.params(v).len() > 500);
+    assert_eq!(hub.param(v, "ANGLE_MAX").unwrap().0.value, new_value);
+}
