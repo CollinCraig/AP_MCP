@@ -218,3 +218,65 @@ fn sitl_arm_takeoff_goto_rtl() {
     wait("RTL", 10, &|| state().mode == "RTL");
     wait("landing and disarm", 120, &|| !state().armed);
 }
+
+#[test]
+#[ignore = "needs ArduPilot SITL; see file header"]
+fn sitl_mission_upload_download() {
+    let (_sitl, addr) = start_sitl();
+    let hub = Hub::new();
+    connect_with_retry(&hub, &addr);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while hub.vehicles().is_empty() {
+        assert!(Instant::now() < deadline, "no vehicle");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let v = hub.vehicle_ref(None).unwrap();
+    let wait = |what: &str, cond: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    let item = |seq, cmd: &str, lat, lon, alt| {
+        ap_link::build_item(seq, cmd, None, [0.0; 4], lat, lon, alt).unwrap()
+    };
+    let items = vec![
+        // Home placeholder: ArduPilot expects item 0 in the GLOBAL frame.
+        ap_link::build_item(
+            0,
+            "WAYPOINT",
+            Some("GLOBAL"),
+            [0.0; 4],
+            -35.363261,
+            149.16523,
+            0.0,
+        )
+        .unwrap(),
+        item(1, "TAKEOFF", 0.0, 0.0, 15.0),
+        item(2, "WAYPOINT", -35.3629, 149.1655, 20.0),
+        item(3, "RETURN_TO_LAUNCH", 0.0, 0.0, 0.0),
+    ];
+    // A freshly booted ArduPilot answers NO_SPACE to uploads for the first few seconds.
+    std::thread::sleep(Duration::from_secs(8));
+    let marker = hub.mission_upload(v, items).unwrap();
+    wait("upload ack", &|| hub.mission_ack(v, marker).is_some());
+    assert_eq!(hub.mission_ack(v, marker).unwrap(), "MAV_MISSION_ACCEPTED");
+
+    hub.mission_request_download(v).unwrap();
+    wait("download", &|| hub.mission_progress(v).complete);
+    let got = hub.mission_items(v);
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[1].command_name, "NAV_TAKEOFF");
+    assert_eq!(got[1].altitude_m, 15.0);
+    assert_eq!(got[2].command_name, "NAV_WAYPOINT");
+    assert!((got[2].latitude_deg - -35.3629).abs() < 1e-6);
+    assert_eq!(got[3].command_name, "NAV_RETURN_TO_LAUNCH");
+
+    let marker = hub.mission_clear(v).unwrap();
+    wait("clear ack", &|| hub.mission_ack(v, marker).is_some());
+    hub.mission_request_download(v).unwrap();
+    wait("empty download", &|| hub.mission_progress(v).complete);
+    assert!(hub.mission_items(v).len() <= 1, "only home may remain");
+}
