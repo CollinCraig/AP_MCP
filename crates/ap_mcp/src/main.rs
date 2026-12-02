@@ -158,6 +158,47 @@ struct MessagesArgs {
     system_id: Option<u8>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct MissionItemArg {
+    /// Command name or number: WAYPOINT, TAKEOFF, LAND, RETURN_TO_LAUNCH, LOITER_TIME,
+    /// LOITER_UNLIM, LOITER_TURNS, DELAY, DO_CHANGE_SPEED, DO_SET_SERVO, DO_JUMP,
+    /// DO_LAND_START, or any MAV_CMD name/number.
+    command: String,
+    /// Latitude in degrees (position commands).
+    latitude_deg: Option<f64>,
+    /// Longitude in degrees (position commands).
+    longitude_deg: Option<f64>,
+    /// Altitude in metres (above home by default; see frame).
+    altitude_m: Option<f32>,
+    /// Command parameter 1 (e.g. hold time for WAYPOINT, seconds for LOITER_TIME).
+    param1: Option<f32>,
+    /// Command parameter 2 (e.g. acceptance radius for WAYPOINT).
+    param2: Option<f32>,
+    /// Command parameter 3.
+    param3: Option<f32>,
+    /// Command parameter 4 (e.g. yaw angle).
+    param4: Option<f32>,
+    /// Frame: GLOBAL_RELATIVE_ALT (default for position commands), GLOBAL (AMSL),
+    /// GLOBAL_TERRAIN_ALT or MISSION (default for DO_ commands).
+    frame: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SetMissionArgs {
+    /// The mission, in order. Do not include the home position; it is added automatically.
+    items: Vec<MissionItemArg>,
+    /// MAVLink system id of the vehicle. Optional when only one vehicle is connected.
+    system_id: Option<u8>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CurrentItemArgs {
+    /// Mission item number to continue from (1 is the first item after home).
+    seq: u16,
+    /// MAVLink system id of the vehicle. Optional when only one vehicle is connected.
+    system_id: Option<u8>,
+}
+
 #[derive(Clone)]
 struct ApMcp {
     hub: Hub,
@@ -806,6 +847,183 @@ impl ApMcp {
             Err(e) => e,
         }
     }
+
+    /// Download the mission.
+    #[tool(
+        description = "Read the mission (waypoints and commands) stored on the vehicle, and which item is current. Item 0 is the home position and is returned separately.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_mission(&self, Parameters(a): Parameters<VehicleArgs>) -> String {
+        let (vr, _) = match self.target(a.system_id) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        if let Err(e) = self.hub.mission_request_download(vr) {
+            return format!("Error: {e}");
+        }
+        let h = self.hub.clone();
+        let done = wait_until(Duration::from_secs(30), move || {
+            h.mission_progress(vr).complete
+        })
+        .await;
+        let progress = self.hub.mission_progress(vr);
+        if !done {
+            return format!(
+                "Error: mission download did not finish ({} of {:?} items received)",
+                progress.received, progress.count
+            );
+        }
+        let mut items = self.hub.mission_items(vr);
+        let home = (!items.is_empty()).then(|| items.remove(0));
+        json(&serde_json::json!({
+            "item_count": items.len(),
+            "current_item": self.hub.mission_current(vr),
+            "home": home,
+            "items": items,
+        }))
+    }
+
+    /// Replace the mission.
+    #[tool(
+        description = "Replace the vehicle's mission with a new list of items (waypoints and commands). ALWAYS confirm the full mission with the user first. Example for a copter: TAKEOFF at altitude 20, WAYPOINT items with latitude/longitude/altitude, then RETURN_TO_LAUNCH. Do not include the home position. To fly it with a multicopter: set_mode GUIDED, arm, takeoff, then set_mode AUTO (a copter in AUTO waits for pilot throttle before a TAKEOFF item, so take off first; use set_current_mission_item to skip the TAKEOFF item). Planes: arm and set_mode AUTO. Replaces any existing mission.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn set_mission(&self, Parameters(a): Parameters<SetMissionArgs>) -> String {
+        if let Some(e) = self.deny_if_read_only() {
+            return e;
+        }
+        let (vr, _) = match self.target(a.system_id) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        if a.items.is_empty() || a.items.len() > 700 {
+            return "Error: a mission needs between 1 and 700 items (use clear_mission to erase it)".into();
+        }
+        // Item 0 is the home position; ArduPilot ignores what we send for it.
+        let here = self.vehicle(vr);
+        let mut items = match ap_link::build_item(
+            0,
+            "WAYPOINT",
+            Some("GLOBAL"),
+            [0.0; 4],
+            here.as_ref().and_then(|v| v.latitude_deg).unwrap_or(0.0),
+            here.as_ref().and_then(|v| v.longitude_deg).unwrap_or(0.0),
+            0.0,
+        ) {
+            Ok(i) => vec![i],
+            Err(e) => return format!("Error: {e}"),
+        };
+        for (n, it) in a.items.iter().enumerate() {
+            let (lat, lon) = (
+                it.latitude_deg.unwrap_or(0.0),
+                it.longitude_deg.unwrap_or(0.0),
+            );
+            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                return format!("Error: item {}: latitude/longitude out of range", n + 1);
+            }
+            let alt = it.altitude_m.unwrap_or(0.0);
+            if !(-500.0..=20000.0).contains(&alt) {
+                return format!("Error: item {}: altitude_m out of range", n + 1);
+            }
+            match ap_link::build_item(
+                (n + 1) as u16,
+                &it.command,
+                it.frame.as_deref(),
+                [
+                    it.param1.unwrap_or(0.0),
+                    it.param2.unwrap_or(0.0),
+                    it.param3.unwrap_or(0.0),
+                    it.param4.unwrap_or(0.0),
+                ],
+                lat,
+                lon,
+                alt,
+            ) {
+                Ok(i) => items.push(i),
+                Err(e) => return format!("Error: item {}: {e}", n + 1),
+            }
+        }
+        let count = items.len() - 1;
+        let marker = match self.hub.mission_upload(vr, items) {
+            Ok(m) => m,
+            Err(e) => return format!("Error: {e}"),
+        };
+        let h = self.hub.clone();
+        let got = wait_until(Duration::from_secs(30), move || {
+            h.mission_ack(vr, marker).is_some()
+        })
+        .await;
+        match (got, self.hub.mission_ack(vr, marker).as_deref()) {
+            (true, Some("MAV_MISSION_ACCEPTED")) => json(&serde_json::json!({ "result": "mission uploaded", "items": count })),
+            (true, Some(r)) => format!("Error: the vehicle rejected the mission ({r}). Check the item order, frames and parameters. NO_SPACE can also mean the autopilot has only just booted; wait a few seconds and retry."),
+            _ => "Error: the vehicle did not confirm the mission upload; read it back with get_mission to see what it has".into(),
+        }
+    }
+
+    /// Erase the mission.
+    #[tool(
+        description = "Erase the mission stored on the vehicle. ALWAYS confirm with the user first.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn clear_mission(&self, Parameters(a): Parameters<VehicleArgs>) -> String {
+        if let Some(e) = self.deny_if_read_only() {
+            return e;
+        }
+        let (vr, _) = match self.target(a.system_id) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        let marker = match self.hub.mission_clear(vr) {
+            Ok(m) => m,
+            Err(e) => return format!("Error: {e}"),
+        };
+        let h = self.hub.clone();
+        let got = wait_until(Duration::from_secs(10), move || {
+            h.mission_ack(vr, marker).is_some()
+        })
+        .await;
+        match (got, self.hub.mission_ack(vr, marker).as_deref()) {
+            (true, Some("MAV_MISSION_ACCEPTED")) => "ok: mission cleared".into(),
+            (true, Some(r)) => format!("Error: the vehicle refused ({r})"),
+            _ => "Error: no confirmation from the vehicle".into(),
+        }
+    }
+
+    /// Choose the next mission item.
+    #[tool(
+        description = "Make a mission item the current one, so AUTO mode continues from it (1 is the first item after home). ALWAYS confirm with the user first.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn set_current_mission_item(&self, Parameters(a): Parameters<CurrentItemArgs>) -> String {
+        if let Some(e) = self.deny_if_read_only() {
+            return e;
+        }
+        let (vr, _) = match self.target(a.system_id) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        let before = self.hub.status_text_seq(vr);
+        let ticket = match self.hub.mission_set_current(vr, a.seq) {
+            Ok(t) => t,
+            Err(e) => return format!("Error: {e}"),
+        };
+        match self.command_outcome(vr, ticket, before).await {
+            Ok(()) => json(&serde_json::json!({ "current_item": a.seq })),
+            Err(e) => e,
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -827,7 +1045,7 @@ impl ServerHandler for ApMcp {
                  set_parameter changes one. Changes affect a real aircraft: ALWAYS confirm \
                  the parameter and new value with the user before set_parameter (and before \
                  arm, set_mode, takeoff or goto), prefer documented ranges, and explain \
-                 the effect. Flying a multicopter: set_mode GUIDED, arm, takeoff, then goto. \
+                 the effect. Flying a multicopter: set_mode GUIDED, arm, takeoff, then goto. Missions: get_mission, set_mission (then arm and set_mode AUTO), clear_mission. \
                  If arming is refused the reasons are returned; get_messages shows recent \
                  autopilot messages.",
             )
