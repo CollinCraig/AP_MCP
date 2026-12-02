@@ -5,11 +5,18 @@ assistant (Claude, ChatGPT, local LLMs) monitor and, in later stages, control an
 configure ArduPilot vehicles. Runs on the user's own machine (Windows, Linux, macOS).
 
 **Status:** early development. Stage 1 is MAVLink over serial/UDP/TCP. The current
-tools are: `list_serial_ports`, `connect`, `disconnect`, `list_links`, `list_nodes`,
-`list_vehicles`, `get_status`, and for parameters `search_parameters`,
-`get_parameter`, `list_parameters` and `set_parameter`. `set_parameter` is the only
-tool that changes the vehicle; it checks the documented range and allowed values and
-the AI is told to confirm with the user first.
+tools are:
+
+- Connections and discovery: `list_serial_ports`, `connect`, `disconnect`, `list_links`,
+  `list_nodes`, `list_vehicles`, `get_status`, `get_messages`.
+- Parameters: `search_parameters`, `get_parameter`, `list_parameters`, `set_parameter`.
+- Flight (multicopter first): `set_mode`, `arm`, `disarm`, `takeoff`, `goto`.
+
+Tools that change the vehicle (`set_parameter`, `set_mode`, `arm`, `disarm`, `takeoff`,
+`goto`) are marked as destructive so MCP clients can ask the user to approve each call,
+and the AI is told to confirm with the user first. Arming never forces; if the autopilot
+refuses, its reasons (pre-arm messages) are returned. Start the server with `--read-only`
+to disable all of them.
 
 Parameter documentation (`apm.pdef.json`) is downloaded from autotest.ardupilot.org on
 first use and cached for a week. It describes the latest ArduPilot release, which may
