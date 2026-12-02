@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ap_link"]
+members = ["crates/ap_link", "crates/ap_mcp"]
 
 [workspace.package]
 version = "0.1.0"
