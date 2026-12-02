@@ -11,9 +11,10 @@ tools are:
   `list_nodes`, `list_vehicles`, `get_status`, `get_messages`.
 - Parameters: `search_parameters`, `get_parameter`, `list_parameters`, `set_parameter`.
 - Flight (multicopter first): `set_mode`, `arm`, `disarm`, `takeoff`, `goto`.
+- Missions: `get_mission`, `set_mission`, `clear_mission`, `set_current_mission_item`.
 
 Tools that change the vehicle (`set_parameter`, `set_mode`, `arm`, `disarm`, `takeoff`,
-`goto`) are marked as destructive so MCP clients can ask the user to approve each call,
+`goto`, `set_mission`, `clear_mission`, `set_current_mission_item`) are marked as destructive so MCP clients can ask the user to approve each call,
 and the AI is told to confirm with the user first. Arming never forces; if the autopilot
 refuses, its reasons (pre-arm messages) are returned. Start the server with `--read-only`
 to disable all of them.
