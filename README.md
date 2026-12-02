@@ -5,8 +5,16 @@ assistant (Claude, ChatGPT, local LLMs) monitor and, in later stages, control an
 configure ArduPilot vehicles. Runs on the user's own machine (Windows, Linux, macOS).
 
 **Status:** early development. Stage 1 is MAVLink over serial/UDP/TCP. The current
-tools are read-only: `list_serial_ports`, `connect`, `disconnect`, `list_links`,
-`list_vehicles`, `get_status`.
+tools are: `list_serial_ports`, `connect`, `disconnect`, `list_links`, `list_nodes`,
+`list_vehicles`, `get_status`, and for parameters `search_parameters`,
+`get_parameter`, `list_parameters` and `set_parameter`. `set_parameter` is the only
+tool that changes the vehicle; it checks the documented range and allowed values and
+the AI is told to confirm with the user first.
+
+Parameter documentation (`apm.pdef.json`) is downloaded from autotest.ardupilot.org on
+first use and cached for a week. It describes the latest ArduPilot release, which may
+not match the firmware on the vehicle. Use `--param-metadata <file-or-dir>` to supply
+your own (for example one generated from your firmware's source).
 
 ## Build
 
