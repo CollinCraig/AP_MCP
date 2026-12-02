@@ -1,0 +1,12 @@
+[package]
+name = "ap_link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mavlink = "0.21"
+serde = { version = "1.0.229", features = ["derive"] }
+serialport = { version = "4.10.1", default-features = false }
+thiserror = "2.0.21"
+tracing = "0.1.44"

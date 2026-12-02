@@ -1,0 +1,602 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! MAVLink link handling for AP_MCP: opens serial/UDP/TCP connections,
+//! discovers vehicles via HEARTBEAT and tracks their latest telemetry.
+
+mod modes;
+
+#[allow(deprecated)]
+use mavlink::dialects::ardupilotmega::{
+    MavAutopilot, MavComponent, MavDataStream, MavMessage, MavModeFlag, MavState, MavType,
+    HEARTBEAT_DATA, REQUEST_DATA_STREAM_DATA,
+};
+use mavlink::{MavConnection, MavHeader};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Errors from the link layer.
+#[derive(Debug, thiserror::Error)]
+pub enum LinkError {
+    /// Opening the connection failed.
+    #[error("could not open connection '{0}': {1}")]
+    Open(String, std::io::Error),
+    /// No link with that id.
+    #[error("no link with id {0}")]
+    NoSuchLink(u32),
+}
+
+/// A serial port found on this machine.
+#[derive(Debug, Clone, Serialize)]
+pub struct PortInfo {
+    /// Port name to connect to (e.g. COM5 or /dev/ttyUSB0).
+    pub name: String,
+    /// Human-readable description (USB product/manufacturer when known).
+    pub description: String,
+}
+
+/// Lists serial ports available on this machine.
+pub fn list_serial_ports() -> Vec<PortInfo> {
+    serialport::available_ports()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            let description = match p.port_type {
+                serialport::SerialPortType::UsbPort(u) => format!(
+                    "USB {:04x}:{:04x} {} {}",
+                    u.vid,
+                    u.pid,
+                    u.manufacturer.unwrap_or_default(),
+                    u.product.unwrap_or_default()
+                )
+                .trim()
+                .to_string(),
+                serialport::SerialPortType::BluetoothPort => "Bluetooth".into(),
+                serialport::SerialPortType::PciPort => "PCI".into(),
+                serialport::SerialPortType::Unknown => "unknown".into(),
+            };
+            PortInfo {
+                name: p.port_name,
+                description,
+            }
+        })
+        .collect()
+}
+
+/// Turns user input into a MAVLink connection string. Accepts full strings
+/// (`udpin:0.0.0.0:14550`, `tcpout:127.0.0.1:5760`, `serial:COM5:57600`) or a
+/// bare serial port name, in which case `baud` (default 57600) is used.
+pub fn normalize_address(address: &str, baud: Option<u32>) -> String {
+    const SCHEMES: [&str; 7] = [
+        "tcpin:",
+        "tcpout:",
+        "udpin:",
+        "udpout:",
+        "udpbcast:",
+        "serial:",
+        "file:",
+    ];
+    if SCHEMES.iter().any(|s| address.starts_with(s)) {
+        address.to_string()
+    } else {
+        format!("serial:{}:{}", address, baud.unwrap_or(57600))
+    }
+}
+
+/// Latest known state of one vehicle (all fields optional until received).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Vehicle {
+    /// Link this vehicle was seen on.
+    pub link_id: u32,
+    /// MAVLink system id.
+    pub system_id: u8,
+    /// MAVLink component id of the autopilot (normally 1).
+    pub component_id: u8,
+    /// Vehicle type, e.g. MAV_TYPE_QUADROTOR.
+    pub vehicle_type: String,
+    /// Autopilot, e.g. MAV_AUTOPILOT_ARDUPILOTMEGA.
+    pub autopilot: String,
+    /// Flight mode name (ArduPilot Copter/Plane), else MODE_n.
+    pub mode: String,
+    /// True when motors are armed.
+    pub armed: bool,
+    /// MAV_STATE, e.g. MAV_STATE_STANDBY.
+    pub system_status: String,
+    /// Seconds since the last heartbeat.
+    pub heartbeat_age_s: f32,
+    /// Latitude in degrees.
+    pub latitude_deg: Option<f64>,
+    /// Longitude in degrees.
+    pub longitude_deg: Option<f64>,
+    /// Altitude above mean sea level, metres.
+    pub altitude_msl_m: Option<f32>,
+    /// Altitude above home, metres.
+    pub altitude_rel_m: Option<f32>,
+    /// Roll, degrees.
+    pub roll_deg: Option<f32>,
+    /// Pitch, degrees.
+    pub pitch_deg: Option<f32>,
+    /// Heading (compass), degrees.
+    pub heading_deg: Option<u16>,
+    /// Airspeed, m/s.
+    pub airspeed_mps: Option<f32>,
+    /// Ground speed, m/s.
+    pub groundspeed_mps: Option<f32>,
+    /// Climb rate, m/s.
+    pub climb_mps: Option<f32>,
+    /// Throttle, percent.
+    pub throttle_pct: Option<u16>,
+    /// Battery voltage, volts.
+    pub battery_voltage_v: Option<f32>,
+    /// Battery current, amps.
+    pub battery_current_a: Option<f32>,
+    /// Battery remaining, percent (-1 unknown).
+    pub battery_remaining_pct: Option<i8>,
+    /// GPS fix type, e.g. GPS_FIX_TYPE_3D_FIX.
+    pub gps_fix: Option<String>,
+    /// Number of satellites.
+    pub gps_satellites: Option<u8>,
+}
+
+/// Latest RADIO_STATUS values from a telemetry radio (SiK, DroneBridge, ...).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RadioStatus {
+    /// Local RSSI (radio-specific units, 0-254).
+    pub rssi: u8,
+    /// Remote RSSI.
+    pub remote_rssi: u8,
+    /// Local noise level.
+    pub noise: u8,
+    /// Remote noise level.
+    pub remote_noise: u8,
+    /// Percent free transmit buffer.
+    pub tx_buffer_pct: u8,
+    /// Receive errors.
+    pub rx_errors: u16,
+}
+
+/// Anything that sends MAVLink on a link: an autopilot, companion computer,
+/// ground station, gimbal, camera, telemetry radio, etc. Identified by
+/// (link, system id, component id).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Node {
+    /// Link this node was seen on.
+    pub link_id: u32,
+    /// MAVLink system id.
+    pub system_id: u8,
+    /// MAVLink component id.
+    pub component_id: u8,
+    /// One of: vehicle, ground_station, companion_computer, gimbal, camera,
+    /// adsb, radio, other, unknown (no heartbeat seen).
+    pub kind: String,
+    /// MAV_TYPE from its heartbeat, if any.
+    pub mav_type: Option<String>,
+    /// MAV_AUTOPILOT from its heartbeat, if any.
+    pub autopilot: Option<String>,
+    /// Seconds since its last heartbeat (None if it never sent one).
+    pub heartbeat_age_s: Option<f32>,
+    /// Seconds since any message from it.
+    pub last_seen_age_s: f32,
+    /// Number of messages received from it.
+    pub message_count: u64,
+    /// Latest radio status, if it sends RADIO_STATUS.
+    pub radio: Option<RadioStatus>,
+}
+
+struct Tracked {
+    v: Vehicle,
+    last_heartbeat: Instant,
+}
+
+struct TrackedNode {
+    n: Node,
+    last_seen: Instant,
+    last_heartbeat: Option<Instant>,
+}
+
+#[derive(Default)]
+struct State {
+    vehicles: HashMap<(u32, u8), Tracked>,
+    nodes: HashMap<(u32, u8, u8), TrackedNode>,
+}
+
+type Vehicles = Arc<Mutex<State>>;
+
+fn classify(t: MavType, autopilot: MavAutopilot) -> &'static str {
+    match t {
+        MavType::MAV_TYPE_GCS => "ground_station",
+        MavType::MAV_TYPE_ONBOARD_CONTROLLER => "companion_computer",
+        MavType::MAV_TYPE_GIMBAL => "gimbal",
+        MavType::MAV_TYPE_CAMERA => "camera",
+        MavType::MAV_TYPE_ADSB => "adsb",
+        MavType::MAV_TYPE_GENERIC if autopilot == MavAutopilot::MAV_AUTOPILOT_INVALID => "other",
+        _ if autopilot != MavAutopilot::MAV_AUTOPILOT_INVALID => "vehicle",
+        _ => "other",
+    }
+}
+
+struct Link {
+    address: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Summary of an open link.
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkInfo {
+    /// Link id used by disconnect.
+    pub id: u32,
+    /// MAVLink connection string.
+    pub address: String,
+}
+
+/// The MAVLink identity this program uses when sending. Every node on a
+/// MAVLink network should have a unique system id (Mission Planner and QGC
+/// default to 255), so this is configurable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    /// MAVLink system id (1-255).
+    pub system_id: u8,
+    /// MAVLink component id.
+    pub component_id: u8,
+}
+
+impl Default for Identity {
+    fn default() -> Self {
+        Self {
+            system_id: 254,
+            component_id: MavComponent::MAV_COMP_ID_MISSIONPLANNER as u8,
+        }
+    }
+}
+
+/// Owns all open links and the discovered vehicles.
+#[derive(Clone, Default)]
+pub struct Hub {
+    identity: Identity,
+    inner: Arc<Mutex<HubInner>>,
+    vehicles: Vehicles,
+}
+
+#[derive(Default)]
+struct HubInner {
+    next_id: u32,
+    links: HashMap<u32, Link>,
+}
+
+impl Hub {
+    /// Creates an empty hub.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an empty hub that sends with the given MAVLink identity.
+    pub fn with_identity(identity: Identity) -> Self {
+        Self {
+            identity,
+            ..Self::default()
+        }
+    }
+
+    /// Opens a connection and starts background reader and heartbeat threads.
+    pub fn connect(&self, address: &str) -> Result<u32, LinkError> {
+        let conn = mavlink::connect::<MavMessage>(address)
+            .map_err(|e| LinkError::Open(address.to_string(), e))?;
+        let conn: Arc<dyn MavConnection<MavMessage> + Send + Sync> = Arc::from(conn);
+        let stop = Arc::new(AtomicBool::new(false));
+        let id = {
+            let mut inner = self.inner.lock().unwrap();
+            let id = inner.next_id;
+            inner.next_id += 1;
+            inner.links.insert(
+                id,
+                Link {
+                    address: address.to_string(),
+                    stop: stop.clone(),
+                },
+            );
+            id
+        };
+        spawn_heartbeat(conn.clone(), stop.clone(), self.identity);
+        spawn_reader(id, conn, stop, self.vehicles.clone(), self.identity);
+        Ok(id)
+    }
+
+    /// Closes a link and forgets its vehicles.
+    pub fn disconnect(&self, id: u32) -> Result<(), LinkError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .links
+            .remove(&id)
+            .ok_or(LinkError::NoSuchLink(id))?;
+        {
+            let mut st = self.vehicles.lock().unwrap();
+            st.vehicles.retain(|(l, _), _| *l != id);
+            st.nodes.retain(|(l, _, _), _| *l != id);
+        }
+        Ok(())
+    }
+
+    /// Lists open links.
+    pub fn links(&self) -> Vec<LinkInfo> {
+        let mut v: Vec<_> = self
+            .inner
+            .lock()
+            .unwrap()
+            .links
+            .iter()
+            .map(|(id, l)| LinkInfo {
+                id: *id,
+                address: l.address.clone(),
+            })
+            .collect();
+        v.sort_by_key(|l| l.id);
+        v
+    }
+
+    /// Returns a snapshot of all known vehicles (autopilots seen via heartbeat).
+    pub fn vehicles(&self) -> Vec<Vehicle> {
+        let mut v: Vec<_> = self
+            .vehicles
+            .lock()
+            .unwrap()
+            .vehicles
+            .values()
+            .map(|t| {
+                let mut v = t.v.clone();
+                v.heartbeat_age_s = t.last_heartbeat.elapsed().as_secs_f32();
+                v
+            })
+            .collect();
+        v.sort_by_key(|v| (v.link_id, v.system_id));
+        v
+    }
+
+    /// Returns a snapshot of every node (autopilot, companion computer,
+    /// ground station, radio, ...) seen on any link.
+    pub fn nodes(&self) -> Vec<Node> {
+        let mut v: Vec<_> = self
+            .vehicles
+            .lock()
+            .unwrap()
+            .nodes
+            .values()
+            .map(|t| {
+                let mut n = t.n.clone();
+                n.heartbeat_age_s = t.last_heartbeat.map(|h| h.elapsed().as_secs_f32());
+                n.last_seen_age_s = t.last_seen.elapsed().as_secs_f32();
+                n
+            })
+            .collect();
+        v.sort_by_key(|n| (n.link_id, n.system_id, n.component_id));
+        v
+    }
+}
+
+fn gcs_header(id: Identity) -> MavHeader {
+    MavHeader {
+        sequence: 0,
+        system_id: id.system_id as u32,
+        component_id: id.component_id,
+    }
+}
+
+fn spawn_heartbeat(
+    conn: Arc<dyn MavConnection<MavMessage> + Send + Sync>,
+    stop: Arc<AtomicBool>,
+    me: Identity,
+) {
+    std::thread::spawn(move || {
+        let hb = MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+            custom_mode: 0,
+            mavtype: MavType::MAV_TYPE_GCS,
+            autopilot: MavAutopilot::MAV_AUTOPILOT_INVALID,
+            base_mode: MavModeFlag::empty(),
+            system_status: MavState::MAV_STATE_ACTIVE,
+            mavlink_version: 3,
+        });
+        while !stop.load(Ordering::Relaxed) {
+            if let Err(e) = conn.send(&gcs_header(me), &hb) {
+                tracing::debug!("heartbeat send failed: {e}");
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+#[allow(deprecated)] // REQUEST_DATA_STREAM is superseded but still the simplest way to get ArduPilot streaming.
+fn request_streams(
+    conn: &(dyn MavConnection<MavMessage> + Send + Sync),
+    me: Identity,
+    sysid: u8,
+    compid: u8,
+) {
+    let req = MavMessage::REQUEST_DATA_STREAM(REQUEST_DATA_STREAM_DATA {
+        req_message_rate: 4,
+        target_system: sysid,
+        target_component: compid,
+        req_stream_id: MavDataStream::MAV_DATA_STREAM_ALL,
+        start_stop: 1,
+    });
+    let _ = conn.send(&gcs_header(me), &req);
+}
+
+fn spawn_reader(
+    link_id: u32,
+    conn: Arc<dyn MavConnection<MavMessage> + Send + Sync>,
+    stop: Arc<AtomicBool>,
+    vehicles: Vehicles,
+    me: Identity,
+) {
+    std::thread::spawn(move || {
+        let mut warned_conflict = false;
+        while !stop.load(Ordering::Relaxed) {
+            let (hdr, msg) = match conn.recv() {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::debug!("recv error on link {link_id}: {e}");
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            // Vehicles with system ids above 255 (MAVLink 2 extension) are not supported.
+            let Ok(sysid) = u8::try_from(hdr.system_id) else {
+                continue;
+            };
+            if sysid == me.system_id && hdr.component_id == me.component_id && !warned_conflict {
+                warned_conflict = true;
+                tracing::warn!(
+                    "another node on link {link_id} uses our MAVLink id {}:{}; pick a different --sysid",
+                    me.system_id,
+                    me.component_id
+                );
+            }
+            let mut new_vehicle = false;
+            {
+                let mut st = vehicles.lock().unwrap();
+                // Record every sender, not only vehicles.
+                let node = st
+                    .nodes
+                    .entry((link_id, sysid, hdr.component_id))
+                    .or_insert_with(|| TrackedNode {
+                        n: Node {
+                            link_id,
+                            system_id: sysid,
+                            component_id: hdr.component_id,
+                            kind: "unknown".into(),
+                            ..Default::default()
+                        },
+                        last_seen: Instant::now(),
+                        last_heartbeat: None,
+                    });
+                node.last_seen = Instant::now();
+                node.n.message_count += 1;
+                match &msg {
+                    MavMessage::HEARTBEAT(h) => {
+                        node.n.kind = classify(h.mavtype, h.autopilot).into();
+                        node.n.mav_type = Some(format!("{:?}", h.mavtype));
+                        node.n.autopilot = Some(format!("{:?}", h.autopilot));
+                        node.last_heartbeat = Some(Instant::now());
+                    }
+                    MavMessage::RADIO_STATUS(r) => {
+                        if node.n.kind == "unknown" {
+                            node.n.kind = "radio".into();
+                        }
+                        node.n.radio = Some(RadioStatus {
+                            rssi: r.rssi,
+                            remote_rssi: r.remrssi,
+                            noise: r.noise,
+                            remote_noise: r.remnoise,
+                            tx_buffer_pct: r.txbuf,
+                            rx_errors: r.rxerrors,
+                        });
+                    }
+                    _ => {}
+                }
+                let is_vehicle = node.n.kind == "vehicle";
+
+                if let MavMessage::HEARTBEAT(h) = &msg {
+                    if is_vehicle {
+                        let t = st.vehicles.entry((link_id, sysid)).or_insert_with(|| {
+                            new_vehicle = true;
+                            Tracked {
+                                v: Vehicle {
+                                    link_id,
+                                    system_id: sysid,
+                                    component_id: hdr.component_id,
+                                    ..Default::default()
+                                },
+                                last_heartbeat: Instant::now(),
+                            }
+                        });
+                        let ty = format!("{:?}", h.mavtype);
+                        t.v.mode = modes::mode_name(&ty, h.custom_mode);
+                        t.v.vehicle_type = ty;
+                        t.v.autopilot = format!("{:?}", h.autopilot);
+                        t.v.armed = h
+                            .base_mode
+                            .contains(MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED);
+                        t.v.system_status = format!("{:?}", h.system_status);
+                        t.last_heartbeat = Instant::now();
+                    }
+                } else if let Some(t) = st.vehicles.get_mut(&(link_id, sysid)) {
+                    // Telemetry only from the autopilot component, so a companion
+                    // computer with the same system id cannot overwrite it.
+                    if t.v.component_id == hdr.component_id {
+                        update_telemetry(&mut t.v, &msg);
+                    }
+                }
+            }
+            if new_vehicle {
+                tracing::info!("discovered vehicle sysid {} on link {link_id}", sysid);
+                request_streams(conn.as_ref(), me, sysid, hdr.component_id);
+            }
+        }
+    });
+}
+
+fn update_telemetry(v: &mut Vehicle, msg: &MavMessage) {
+    match msg {
+        MavMessage::GLOBAL_POSITION_INT(m) => {
+            v.latitude_deg = Some(m.lat as f64 * 1e-7);
+            v.longitude_deg = Some(m.lon as f64 * 1e-7);
+            v.altitude_msl_m = Some(m.alt as f32 * 1e-3);
+            v.altitude_rel_m = Some(m.relative_alt as f32 * 1e-3);
+            v.heading_deg = Some(m.hdg / 100);
+        }
+        MavMessage::ATTITUDE(m) => {
+            v.roll_deg = Some(m.roll.to_degrees());
+            v.pitch_deg = Some(m.pitch.to_degrees());
+        }
+        MavMessage::VFR_HUD(m) => {
+            v.airspeed_mps = Some(m.airspeed);
+            v.groundspeed_mps = Some(m.groundspeed);
+            v.climb_mps = Some(m.climb);
+            v.throttle_pct = Some(m.throttle);
+        }
+        MavMessage::SYS_STATUS(m) => {
+            v.battery_voltage_v =
+                (m.voltage_battery != u16::MAX).then_some(m.voltage_battery as f32 * 1e-3);
+            v.battery_current_a =
+                (m.current_battery >= 0).then_some(m.current_battery as f32 * 1e-2);
+            v.battery_remaining_pct = Some(m.battery_remaining);
+        }
+        MavMessage::GPS_RAW_INT(m) => {
+            v.gps_fix = Some(format!("{:?}", m.fix_type));
+            v.gps_satellites = (m.satellites_visible != u8::MAX).then_some(m.satellites_visible);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize() {
+        assert_eq!(normalize_address("COM5", None), "serial:COM5:57600");
+        assert_eq!(
+            normalize_address("/dev/ttyUSB0", Some(115200)),
+            "serial:/dev/ttyUSB0:115200"
+        );
+        assert_eq!(
+            normalize_address("udpin:0.0.0.0:14550", None),
+            "udpin:0.0.0.0:14550"
+        );
+    }
+
+    #[test]
+    fn modes() {
+        assert_eq!(modes::mode_name("MAV_TYPE_QUADROTOR", 5), "LOITER");
+        assert_eq!(modes::mode_name("MAV_TYPE_FIXED_WING", 10), "AUTO");
+        assert_eq!(modes::mode_name("MAV_TYPE_QUADROTOR", 99), "MODE_99");
+    }
+}
