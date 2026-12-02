@@ -23,6 +23,8 @@ first use and cached for a week. It describes the latest ArduPilot release, whic
 not match the firmware on the vehicle. Use `--param-metadata <file-or-dir>` to supply
 your own (for example one generated from your firmware's source).
 
+See [docs/SETUP.md](docs/SETUP.md) for connection options, assistant setup and safety notes.
+
 ## Build
 
 ```
