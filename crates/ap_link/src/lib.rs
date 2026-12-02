@@ -3,15 +3,19 @@
 //! discovers vehicles via HEARTBEAT and tracks their latest telemetry.
 
 mod metadata;
+mod mission;
 mod modes;
 
 pub use metadata::{Metadata, ParamMeta};
+pub use mission::{build_item, parse_command, parse_frame, MissionItem};
 pub use modes::{mode_name, mode_names, mode_number};
 
 #[allow(deprecated)]
 use mavlink::dialects::ardupilotmega::{
-    MavAutopilot, MavCmd, MavComponent, MavDataStream, MavFrame, MavMessage, MavModeFlag,
-    MavParamType, MavState, MavType, COMMAND_INT_DATA, COMMAND_LONG_DATA, HEARTBEAT_DATA,
+    MavAutopilot, MavCmd, MavComponent, MavDataStream, MavFrame, MavMessage, MavMissionResult,
+    MavModeFlag, MavParamType, MavState, MavType, COMMAND_INT_DATA, COMMAND_LONG_DATA,
+    HEARTBEAT_DATA, MISSION_ACK_DATA, MISSION_CLEAR_ALL_DATA, MISSION_COUNT_DATA,
+    MISSION_ITEM_INT_DATA, MISSION_REQUEST_INT_DATA, MISSION_REQUEST_LIST_DATA,
     PARAM_REQUEST_LIST_DATA, PARAM_REQUEST_READ_DATA, PARAM_SET_DATA, REQUEST_DATA_STREAM_DATA,
 };
 use mavlink::{MavConnection, MavHeader};
@@ -216,6 +220,34 @@ struct State {
     ack_seq: u64,
     status_texts: HashMap<(u32, u8), std::collections::VecDeque<StatusText>>,
     text_seq: u64,
+    missions: HashMap<(u32, u8), MissionState>,
+    mission_seq: u64,
+}
+
+#[derive(Default)]
+struct MissionState {
+    /// A download is in progress.
+    downloading: bool,
+    /// Item count announced by the vehicle for the current/last download.
+    count: Option<u16>,
+    items: HashMap<u16, MissionItem>,
+    /// Items being uploaded; the vehicle requests them one by one.
+    upload: Option<Vec<MissionItem>>,
+    /// Latest MISSION_ACK result and the sequence number of that event.
+    ack: Option<(String, u64)>,
+    /// Item the vehicle reports as current.
+    current: Option<u16>,
+}
+
+/// Progress of a mission download.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct MissionProgress {
+    /// Items received so far.
+    pub received: usize,
+    /// Items the vehicle announced (None until it answers).
+    pub count: Option<u16>,
+    /// True when all items have arrived.
+    pub complete: bool,
 }
 
 /// A STATUSTEXT message from the autopilot (pre-arm failures, warnings, ...).
@@ -406,6 +438,7 @@ impl Hub {
             st.params.retain(|(l, _), _| *l != id);
             st.acks.retain(|(l, _, _), _| *l != id);
             st.status_texts.retain(|(l, _), _| *l != id);
+            st.missions.retain(|(l, _), _| *l != id);
         }
         Ok(())
     }
@@ -709,6 +742,123 @@ impl Hub {
             .map_or(0, |t| t.seq)
     }
 
+    /// Starts downloading the mission from the vehicle. Follow with `mission_progress`
+    /// and `mission_items`. Item 0 is the home position.
+    pub fn mission_request_download(&self, v: VehicleRef) -> Result<(), LinkError> {
+        {
+            let mut st = self.vehicles.lock().unwrap();
+            let m = st.missions.entry((v.link_id, v.system_id)).or_default();
+            m.downloading = true;
+            m.count = None;
+            m.items.clear();
+        }
+        self.send(
+            v.link_id,
+            &MavMessage::MISSION_REQUEST_LIST(MISSION_REQUEST_LIST_DATA {
+                target_system: v.system_id,
+                target_component: v.component_id,
+            }),
+        )
+    }
+
+    /// How much of the mission download has arrived.
+    pub fn mission_progress(&self, v: VehicleRef) -> MissionProgress {
+        let st = self.vehicles.lock().unwrap();
+        match st.missions.get(&(v.link_id, v.system_id)) {
+            Some(m) => MissionProgress {
+                received: m.items.len(),
+                count: m.count,
+                complete: !m.downloading && m.count.is_some_and(|c| m.items.len() >= c as usize),
+            },
+            None => MissionProgress {
+                received: 0,
+                count: None,
+                complete: false,
+            },
+        }
+    }
+
+    /// Downloaded mission items, ordered by sequence number.
+    pub fn mission_items(&self, v: VehicleRef) -> Vec<MissionItem> {
+        let st = self.vehicles.lock().unwrap();
+        let mut items: Vec<_> = st
+            .missions
+            .get(&(v.link_id, v.system_id))
+            .map(|m| m.items.values().cloned().collect())
+            .unwrap_or_default();
+        items.sort_by_key(|i| i.seq);
+        items
+    }
+
+    /// Uploads a mission, replacing the one on the vehicle. `items` must be in
+    /// order with `seq` 0, 1, 2... where item 0 is the home position. The vehicle
+    /// then requests each item; watch for the result with `mission_ack`.
+    pub fn mission_upload(&self, v: VehicleRef, items: Vec<MissionItem>) -> Result<u64, LinkError> {
+        let count = u16::try_from(items.len())
+            .map_err(|_| LinkError::Request("mission too long".into()))?;
+        let before = {
+            let mut st = self.vehicles.lock().unwrap();
+            let before = st.mission_seq;
+            let m = st.missions.entry((v.link_id, v.system_id)).or_default();
+            m.upload = Some(items);
+            before
+        };
+        self.send(
+            v.link_id,
+            &MavMessage::MISSION_COUNT(MISSION_COUNT_DATA {
+                count,
+                target_system: v.system_id,
+                target_component: v.component_id,
+            }),
+        )?;
+        Ok(before)
+    }
+
+    /// Erases the vehicle's mission. Returns a marker for `mission_ack`.
+    pub fn mission_clear(&self, v: VehicleRef) -> Result<u64, LinkError> {
+        let before = self.vehicles.lock().unwrap().mission_seq;
+        self.send(
+            v.link_id,
+            &MavMessage::MISSION_CLEAR_ALL(MISSION_CLEAR_ALL_DATA {
+                target_system: v.system_id,
+                target_component: v.component_id,
+            }),
+        )?;
+        Ok(before)
+    }
+
+    /// Makes `seq` the current mission item (MAV_CMD_DO_SET_MISSION_CURRENT).
+    pub fn mission_set_current(&self, v: VehicleRef, seq: u16) -> Result<CommandTicket, LinkError> {
+        self.send_command_long(
+            v,
+            MavCmd::MAV_CMD_DO_SET_MISSION_CURRENT,
+            [f32::from(seq), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+    }
+
+    /// The vehicle's MISSION_ACK result (e.g. `MAV_MISSION_ACCEPTED`) if one arrived
+    /// after the marker returned by `mission_upload` or `mission_clear`.
+    pub fn mission_ack(&self, v: VehicleRef, since: u64) -> Option<String> {
+        self.vehicles
+            .lock()
+            .unwrap()
+            .missions
+            .get(&(v.link_id, v.system_id))
+            .and_then(|m| m.ack.clone())
+            .filter(|(_, s)| *s > since)
+            .map(|(r, _)| r)
+    }
+
+    /// The mission item the vehicle reports as current.
+    pub fn mission_current(&self, v: VehicleRef) -> Option<u16> {
+        self.vehicles
+            .lock()
+            .unwrap()
+            .missions
+            .get(&(v.link_id, v.system_id))
+            .and_then(|m| m.current)
+    }
+
     /// Returns a snapshot of all known vehicles (autopilots seen via heartbeat).
     pub fn vehicles(&self) -> Vec<Vehicle> {
         let mut v: Vec<_> = self
@@ -796,6 +946,44 @@ fn request_streams(
     let _ = conn.send(&gcs_header(me), &req);
 }
 
+fn mission_request(sys: u8, comp: u8, seq: u16) -> MavMessage {
+    MavMessage::MISSION_REQUEST_INT(MISSION_REQUEST_INT_DATA {
+        seq,
+        target_system: sys,
+        target_component: comp,
+    })
+}
+
+fn mission_ack(sys: u8, comp: u8) -> MavMessage {
+    MavMessage::MISSION_ACK(MISSION_ACK_DATA {
+        target_system: sys,
+        target_component: comp,
+        mavtype: MavMissionResult::MAV_MISSION_ACCEPTED,
+    })
+}
+
+fn mission_item_msg(i: &MissionItem, sys: u8, comp: u8) -> MavMessage {
+    MavMessage::MISSION_ITEM_INT(MISSION_ITEM_INT_DATA {
+        param1: i.param1,
+        param2: i.param2,
+        param3: i.param3,
+        param4: i.param4,
+        x: (i.latitude_deg * 1e7).round() as i32,
+        y: (i.longitude_deg * 1e7).round() as i32,
+        z: i.altitude_m,
+        seq: i.seq,
+        command: i.cmd.unwrap_or(MavCmd::MAV_CMD_NAV_WAYPOINT),
+        target_system: sys,
+        target_component: comp,
+        frame: i
+            .frame_enum
+            .unwrap_or(MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT),
+        current: 0,
+        autocontinue: u8::from(i.autocontinue),
+    })
+}
+
+#[allow(deprecated)] // legacy MISSION_REQUEST must still be answered
 fn spawn_reader(
     link_id: u32,
     conn: Arc<dyn MavConnection<MavMessage> + Send + Sync>,
@@ -827,6 +1015,7 @@ fn spawn_reader(
                 );
             }
             let mut new_vehicle = false;
+            let mut replies: Vec<MavMessage> = Vec::new();
             {
                 let mut st = vehicles.lock().unwrap();
                 // Record every sender, not only vehicles.
@@ -896,6 +1085,75 @@ fn spawn_reader(
                         q.pop_front();
                     }
                 }
+                if from_autopilot {
+                    let (tsys, tcomp) = (sysid, hdr.component_id);
+                    match &msg {
+                        MavMessage::MISSION_COUNT(c) => {
+                            let m = st.missions.entry((link_id, sysid)).or_default();
+                            if m.downloading {
+                                m.count = Some(c.count);
+                                m.items.clear();
+                                if c.count == 0 {
+                                    m.downloading = false;
+                                    replies.push(mission_ack(tsys, tcomp));
+                                } else {
+                                    replies.push(mission_request(tsys, tcomp, 0));
+                                }
+                            }
+                        }
+                        MavMessage::MISSION_ITEM_INT(i) => {
+                            let m = st.missions.entry((link_id, sysid)).or_default();
+                            if let (true, Some(count)) = (m.downloading, m.count) {
+                                if i.seq < count {
+                                    m.items.insert(i.seq, mission::from_wire(i));
+                                }
+                                if m.items.len() >= count as usize {
+                                    m.downloading = false;
+                                    replies.push(mission_ack(tsys, tcomp));
+                                } else if let Some(next) =
+                                    (0..count).find(|n| !m.items.contains_key(n))
+                                {
+                                    replies.push(mission_request(tsys, tcomp, next));
+                                }
+                            }
+                        }
+                        // ArduPilot asks with the legacy MISSION_REQUEST until it has seen
+                        // an INT message from us; answering with an INT item is accepted.
+                        MavMessage::MISSION_REQUEST(r) => {
+                            if let Some(item) = st
+                                .missions
+                                .get(&(link_id, sysid))
+                                .and_then(|m| m.upload.as_ref())
+                                .and_then(|u| u.get(r.seq as usize))
+                            {
+                                replies.push(mission_item_msg(item, tsys, tcomp));
+                            }
+                        }
+                        MavMessage::MISSION_REQUEST_INT(r) => {
+                            if let Some(item) = st
+                                .missions
+                                .get(&(link_id, sysid))
+                                .and_then(|m| m.upload.as_ref())
+                                .and_then(|u| u.get(r.seq as usize))
+                            {
+                                replies.push(mission_item_msg(item, tsys, tcomp));
+                            }
+                        }
+                        MavMessage::MISSION_ACK(a) => {
+                            st.mission_seq += 1;
+                            let seq = st.mission_seq;
+                            let m = st.missions.entry((link_id, sysid)).or_default();
+                            // Only an ack during an upload is a result; the vehicle also
+                            // acks messages we send while clearing.
+                            m.ack = Some((format!("{:?}", a.mavtype), seq));
+                            m.upload = None;
+                        }
+                        MavMessage::MISSION_CURRENT(c) => {
+                            st.missions.entry((link_id, sysid)).or_default().current = Some(c.seq);
+                        }
+                        _ => {}
+                    }
+                }
                 if let MavMessage::PARAM_VALUE(p) = &msg {
                     if st
                         .vehicles
@@ -953,6 +1211,9 @@ fn spawn_reader(
                         update_telemetry(&mut t.v, &msg);
                     }
                 }
+            }
+            for r in &replies {
+                let _ = conn.send(&gcs_header(me), r);
             }
             if new_vehicle {
                 tracing::info!("discovered vehicle sysid {} on link {link_id}", sysid);

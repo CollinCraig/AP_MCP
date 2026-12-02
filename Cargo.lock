@@ -78,6 +78,7 @@ name = "ap_link"
 version = "0.1.0"
 dependencies = [
  "mavlink",
+ "num-traits",
  "serde",
  "serde_json",
  "serialport",
