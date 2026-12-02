@@ -3,7 +3,7 @@
 
 mod meta_store;
 
-use ap_link::{Hub, ParamMeta, ParamValue, VehicleRef};
+use ap_link::{CommandTicket, Hub, ParamMeta, ParamValue, VehicleRef};
 use clap::{Parser, Subcommand};
 use meta_store::MetaStore;
 use rmcp::{
@@ -39,6 +39,9 @@ struct Cli {
     /// downloaded from autotest.ardupilot.org and cached for a week.
     #[arg(long, global = true)]
     param_metadata: Option<std::path::PathBuf>,
+    /// Disable every tool that changes the vehicle (parameters, mode, arming, takeoff, goto).
+    #[arg(long, global = true)]
+    read_only: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -113,19 +116,144 @@ struct ListParamArgs {
     system_id: Option<u8>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct VehicleArgs {
+    /// MAVLink system id of the vehicle. Optional when only one vehicle is connected.
+    system_id: Option<u8>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ModeArgs {
+    /// Flight mode name, e.g. GUIDED, LOITER, RTL, LAND, AUTO, STABILIZE, QHOVER.
+    mode: String,
+    /// MAVLink system id of the vehicle. Optional when only one vehicle is connected.
+    system_id: Option<u8>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TakeoffArgs {
+    /// Target altitude in metres above the takeoff point.
+    altitude_m: f32,
+    /// MAVLink system id of the vehicle. Optional when only one vehicle is connected.
+    system_id: Option<u8>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct GotoArgs {
+    /// Latitude in degrees.
+    latitude_deg: f64,
+    /// Longitude in degrees.
+    longitude_deg: f64,
+    /// Altitude in metres above the home position.
+    altitude_m: f32,
+    /// MAVLink system id of the vehicle. Optional when only one vehicle is connected.
+    system_id: Option<u8>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct MessagesArgs {
+    /// How many recent messages to return (default 20).
+    count: Option<usize>,
+    /// MAVLink system id of the vehicle. Optional when only one vehicle is connected.
+    system_id: Option<u8>,
+}
+
 #[derive(Clone)]
 struct ApMcp {
     hub: Hub,
     meta: Arc<MetaStore>,
+    read_only: bool,
     tool_router: ToolRouter<Self>,
 }
 
 impl ApMcp {
-    fn new(hub: Hub, meta: MetaStore) -> Self {
+    fn new(hub: Hub, meta: MetaStore, read_only: bool) -> Self {
         Self {
             hub,
             meta: Arc::new(meta),
+            read_only,
             tool_router: Self::tool_router(),
+        }
+    }
+
+    async fn arm_disarm(&self, system_id: Option<u8>, arm: bool) -> String {
+        if let Some(e) = self.deny_if_read_only() {
+            return e;
+        }
+        let (vr, _) = match self.target(system_id) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        let before = self.hub.status_text_seq(vr);
+        let ticket = match self.hub.arm(vr, arm) {
+            Ok(t) => t,
+            Err(e) => return format!("Error: {e}"),
+        };
+        if let Err(e) = self.command_outcome(vr, ticket, before).await {
+            return e;
+        }
+        let h = self.hub.clone();
+        let reached = wait_until(Duration::from_secs(5), move || {
+            h.vehicles()
+                .iter()
+                .any(|v| v.link_id == vr.link_id && v.system_id == vr.system_id && v.armed == arm)
+        })
+        .await;
+        json(
+            &serde_json::json!({ "armed": self.vehicle(vr).map(|v| v.armed), "as_requested": reached }),
+        )
+    }
+
+    /// Returns an error message if this server was started with --read-only.
+    fn deny_if_read_only(&self) -> Option<String> {
+        self.read_only.then(|| {
+            "Error: this server was started with --read-only, so it cannot change the vehicle"
+                .to_string()
+        })
+    }
+
+    fn vehicle(&self, vr: VehicleRef) -> Option<ap_link::Vehicle> {
+        self.hub
+            .vehicles()
+            .into_iter()
+            .find(|v| v.link_id == vr.link_id && v.system_id == vr.system_id)
+    }
+
+    /// Waits for the vehicle's answer to a command. On refusal the new STATUSTEXT
+    /// messages (e.g. pre-arm failures) are included, since they explain why.
+    async fn command_outcome(
+        &self,
+        vr: VehicleRef,
+        ticket: CommandTicket,
+        text_seq_before: u64,
+    ) -> Result<(), String> {
+        let h = self.hub.clone();
+        let got = wait_until(Duration::from_secs(5), move || {
+            h.command_result(vr, ticket).is_some()
+        })
+        .await;
+        let result = self.hub.command_result(vr, ticket);
+        let reasons = || -> String {
+            let t: Vec<String> = self
+                .hub
+                .status_texts(vr, 20)
+                .into_iter()
+                .filter(|t| t.seq > text_seq_before)
+                .map(|t| t.text)
+                .collect();
+            if t.is_empty() {
+                String::new()
+            } else {
+                format!(" Vehicle messages: {}", t.join(" | "))
+            }
+        };
+        match (got, result.as_deref()) {
+            (true, Some("MAV_RESULT_ACCEPTED" | "MAV_RESULT_IN_PROGRESS")) => Ok(()),
+            (true, Some(r)) => Err(format!(
+                "Error: the vehicle refused the command ({r}).{}",
+                reasons()
+            )),
+            _ => Err(format!("Error: no response from the vehicle.{}", reasons())),
         }
     }
 
@@ -344,6 +472,9 @@ impl ApMcp {
         )
     )]
     async fn set_parameter(&self, Parameters(a): Parameters<SetParamArgs>) -> String {
+        if let Some(e) = self.deny_if_read_only() {
+            return e;
+        }
         let (vr, fw) = match self.target(a.system_id) {
             Ok(t) => t,
             Err(e) => return e,
@@ -484,6 +615,197 @@ impl ApMcp {
         }
         json(&out)
     }
+
+    /// Recent vehicle messages.
+    #[tool(
+        description = "Get recent text messages from the autopilot (STATUSTEXT): pre-arm check failures, failsafe warnings, mode changes, calibration results. Useful to find out why arming failed.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_messages(&self, Parameters(a): Parameters<MessagesArgs>) -> String {
+        let (vr, _) = match self.target(a.system_id) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        json(
+            &self
+                .hub
+                .status_texts(vr, a.count.unwrap_or(20).clamp(1, 100)),
+        )
+    }
+
+    /// Change flight mode.
+    #[tool(
+        description = "Change the vehicle's flight mode (e.g. GUIDED, LOITER, RTL, LAND, AUTO, STABILIZE). ALWAYS confirm with the user first. RTL returns to launch and LAND lands where the vehicle is.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn set_mode(&self, Parameters(a): Parameters<ModeArgs>) -> String {
+        if let Some(e) = self.deny_if_read_only() {
+            return e;
+        }
+        let (vr, _) = match self.target(a.system_id) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        let Some(v) = self.vehicle(vr) else {
+            return "Error: vehicle disappeared".into();
+        };
+        let Some(num) = ap_link::mode_number(&v.vehicle_type, &a.mode) else {
+            let names = ap_link::mode_names(&v.vehicle_type);
+            return if names.is_empty() {
+                format!("Error: flight modes are not known for {}", v.vehicle_type)
+            } else {
+                format!(
+                    "Error: unknown mode '{}'. Known modes: {}",
+                    a.mode,
+                    names.join(", ")
+                )
+            };
+        };
+        let before = self.hub.status_text_seq(vr);
+        let ticket = match self.hub.set_mode(vr, num) {
+            Ok(t) => t,
+            Err(e) => return format!("Error: {e}"),
+        };
+        if let Err(e) = self.command_outcome(vr, ticket, before).await {
+            return e;
+        }
+        let want = a.mode.trim().to_ascii_uppercase();
+        let h = self.hub.clone();
+        let reached = wait_until(Duration::from_secs(3), move || {
+            h.vehicles()
+                .iter()
+                .any(|v| v.link_id == vr.link_id && v.system_id == vr.system_id && v.mode == want)
+        })
+        .await;
+        let now = self.vehicle(vr).map(|v| v.mode).unwrap_or_default();
+        json(
+            &serde_json::json!({ "requested_mode": a.mode.to_ascii_uppercase(), "current_mode": now, "mode_reached": reached }),
+        )
+    }
+
+    /// Arm the motors.
+    #[tool(
+        description = "ARM the vehicle's motors. DANGEROUS: propellers can spin. ALWAYS confirm with the user first, and only when the user says the area is clear. Never forces: pre-arm checks must pass. If arming is refused the reasons from the autopilot are returned.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn arm(&self, Parameters(a): Parameters<VehicleArgs>) -> String {
+        self.arm_disarm(a.system_id, true).await
+    }
+
+    /// Disarm the motors.
+    #[tool(
+        description = "DISARM the vehicle's motors. ALWAYS confirm with the user first. Refused by the autopilot while flying. Never forces.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn disarm(&self, Parameters(a): Parameters<VehicleArgs>) -> String {
+        self.arm_disarm(a.system_id, false).await
+    }
+
+    /// Multicopter takeoff.
+    #[tool(
+        description = "Take off a multicopter to an altitude above the takeoff point. The vehicle must already be armed and in GUIDED mode (use set_mode GUIDED, then arm). ALWAYS confirm altitude with the user first. For planes use set_mode TAKEOFF instead.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn takeoff(&self, Parameters(a): Parameters<TakeoffArgs>) -> String {
+        if let Some(e) = self.deny_if_read_only() {
+            return e;
+        }
+        let (vr, _) = match self.target(a.system_id) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        let Some(v) = self.vehicle(vr) else {
+            return "Error: vehicle disappeared".into();
+        };
+        if !(0.5..=500.0).contains(&a.altitude_m) {
+            return "Error: altitude_m must be between 0.5 and 500".into();
+        }
+        if v.vehicle_type.contains("FIXED_WING") || v.vehicle_type.contains("VTOL") {
+            return "Error: takeoff is for multicopters. For a plane use set_mode TAKEOFF (needs TKOFF_* parameters set up).".into();
+        }
+        if !v.armed || v.mode != "GUIDED" {
+            return format!(
+                "Error: the vehicle must be armed and in GUIDED mode first (currently {}, {}).",
+                v.mode,
+                if v.armed { "armed" } else { "disarmed" }
+            );
+        }
+        let before = self.hub.status_text_seq(vr);
+        let ticket = match self.hub.takeoff(vr, a.altitude_m) {
+            Ok(t) => t,
+            Err(e) => return format!("Error: {e}"),
+        };
+        match self.command_outcome(vr, ticket, before).await {
+            Ok(()) => json(
+                &serde_json::json!({ "result": "takeoff accepted", "target_altitude_m": a.altitude_m }),
+            ),
+            Err(e) => e,
+        }
+    }
+
+    /// Fly to a position.
+    #[tool(
+        description = "Fly the vehicle to a latitude/longitude and altitude (metres above home). The vehicle must be armed, in the air and in GUIDED mode. ALWAYS confirm the destination with the user first.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn goto(&self, Parameters(a): Parameters<GotoArgs>) -> String {
+        if let Some(e) = self.deny_if_read_only() {
+            return e;
+        }
+        let (vr, _) = match self.target(a.system_id) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        let Some(v) = self.vehicle(vr) else {
+            return "Error: vehicle disappeared".into();
+        };
+        if !(-90.0..=90.0).contains(&a.latitude_deg) || !(-180.0..=180.0).contains(&a.longitude_deg)
+        {
+            return "Error: latitude/longitude out of range".into();
+        }
+        if !(0.0..=1000.0).contains(&a.altitude_m) {
+            return "Error: altitude_m must be between 0 and 1000 (metres above home)".into();
+        }
+        if !v.armed || v.mode != "GUIDED" {
+            return format!(
+                "Error: the vehicle must be armed and in GUIDED mode first (currently {}, {}).",
+                v.mode,
+                if v.armed { "armed" } else { "disarmed" }
+            );
+        }
+        let before = self.hub.status_text_seq(vr);
+        let ticket = match self
+            .hub
+            .goto(vr, a.latitude_deg, a.longitude_deg, a.altitude_m)
+        {
+            Ok(t) => t,
+            Err(e) => return format!("Error: {e}"),
+        };
+        match self.command_outcome(vr, ticket, before).await {
+            Ok(()) => json(&serde_json::json!({ "result": "goto accepted" })),
+            Err(e) => e,
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -504,8 +826,10 @@ impl ServerHandler for ApMcp {
                  documented parameters, get_parameter and list_parameters read values, \
                  set_parameter changes one. Changes affect a real aircraft: ALWAYS confirm \
                  the parameter and new value with the user before set_parameter (and before \
-                 any future arm or mode-change tool), prefer documented ranges, and explain \
-                 the effect. No tool can arm or move a vehicle yet.",
+                 arm, set_mode, takeoff or goto), prefer documented ranges, and explain \
+                 the effect. Flying a multicopter: set_mode GUIDED, arm, takeoff, then goto. \
+                 If arming is refused the reasons are returned; get_messages shows recent \
+                 autopilot messages.",
             )
     }
 }
@@ -541,7 +865,7 @@ async fn main() -> anyhow::Result<()> {
         let id = hub.connect(&addr)?;
         tracing::info!("opened link {id}: {addr}");
     }
-    let service = ApMcp::new(hub, meta)
+    let service = ApMcp::new(hub, meta, cli.read_only)
         .serve(rmcp::transport::stdio())
         .await?;
     service.waiting().await?;
