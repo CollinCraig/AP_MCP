@@ -29,6 +29,40 @@ pub fn mode_name(mav_type: &str, custom_mode: u32) -> String {
         .unwrap_or_else(|| format!("MODE_{custom_mode}"))
 }
 
+fn table_for(mav_type: &str) -> &'static [(u32, &'static str)] {
+    match mav_type {
+        "MAV_TYPE_FIXED_WING"
+        | "MAV_TYPE_VTOL_TAILSITTER_DUOROTOR"
+        | "MAV_TYPE_VTOL_TAILSITTER_QUADROTOR"
+        | "MAV_TYPE_VTOL_TILTROTOR"
+        | "MAV_TYPE_VTOL_FIXEDROTOR"
+        | "MAV_TYPE_VTOL_TAILSITTER"
+        | "MAV_TYPE_VTOL_TILT_ROTOR" => PLANE,
+        "MAV_TYPE_QUADROTOR"
+        | "MAV_TYPE_HEXAROTOR"
+        | "MAV_TYPE_OCTOROTOR"
+        | "MAV_TYPE_TRICOPTER"
+        | "MAV_TYPE_COAXIAL"
+        | "MAV_TYPE_HELICOPTER"
+        | "MAV_TYPE_DODECAROTOR"
+        | "MAV_TYPE_DECAROTOR" => COPTER,
+        _ => &[],
+    }
+}
+
+/// Returns the custom mode number for a mode name (case-insensitive).
+pub fn mode_number(mav_type: &str, name: &str) -> Option<u32> {
+    table_for(mav_type)
+        .iter()
+        .find(|(_, n)| n.eq_ignore_ascii_case(name.trim()))
+        .map(|(num, _)| *num)
+}
+
+/// Lists the known mode names for a vehicle type.
+pub fn mode_names(mav_type: &str) -> Vec<&'static str> {
+    table_for(mav_type).iter().map(|(_, n)| *n).collect()
+}
+
 const COPTER: &[(u32, &str)] = &[
     (0, "STABILIZE"),
     (1, "ACRO"),

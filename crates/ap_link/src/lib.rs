@@ -6,12 +6,13 @@ mod metadata;
 mod modes;
 
 pub use metadata::{Metadata, ParamMeta};
+pub use modes::{mode_name, mode_names, mode_number};
 
 #[allow(deprecated)]
 use mavlink::dialects::ardupilotmega::{
-    MavAutopilot, MavComponent, MavDataStream, MavMessage, MavModeFlag, MavParamType, MavState,
-    MavType, HEARTBEAT_DATA, PARAM_REQUEST_LIST_DATA, PARAM_REQUEST_READ_DATA, PARAM_SET_DATA,
-    REQUEST_DATA_STREAM_DATA,
+    MavAutopilot, MavCmd, MavComponent, MavDataStream, MavFrame, MavMessage, MavModeFlag,
+    MavParamType, MavState, MavType, COMMAND_INT_DATA, COMMAND_LONG_DATA, HEARTBEAT_DATA,
+    PARAM_REQUEST_LIST_DATA, PARAM_REQUEST_READ_DATA, PARAM_SET_DATA, REQUEST_DATA_STREAM_DATA,
 };
 use mavlink::{MavConnection, MavHeader};
 use serde::Serialize;
@@ -210,6 +211,29 @@ struct State {
     vehicles: HashMap<(u32, u8), Tracked>,
     nodes: HashMap<(u32, u8, u8), TrackedNode>,
     params: HashMap<(u32, u8), ParamTable>,
+    /// Latest COMMAND_ACK per (link, system, command id): (result, sequence).
+    acks: HashMap<(u32, u8, u32), (String, u64)>,
+    ack_seq: u64,
+    status_texts: HashMap<(u32, u8), std::collections::VecDeque<StatusText>>,
+    text_seq: u64,
+}
+
+/// A STATUSTEXT message from the autopilot (pre-arm failures, warnings, ...).
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusText {
+    /// Increases with every message; use to see what is new.
+    pub seq: u64,
+    /// MAV_SEVERITY, e.g. MAV_SEVERITY_CRITICAL.
+    pub severity: String,
+    /// The message.
+    pub text: String,
+}
+
+/// Identifies a sent command so its acknowledgement can be found.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandTicket {
+    command: u32,
+    ack_seq_before: u64,
 }
 
 /// One parameter as last reported by the vehicle.
@@ -380,6 +404,8 @@ impl Hub {
             st.vehicles.retain(|(l, _), _| *l != id);
             st.nodes.retain(|(l, _, _), _| *l != id);
             st.params.retain(|(l, _), _| *l != id);
+            st.acks.retain(|(l, _, _), _| *l != id);
+            st.status_texts.retain(|(l, _), _| *l != id);
         }
         Ok(())
     }
@@ -554,6 +580,135 @@ impl Hub {
         }
     }
 
+    fn command_ticket(&self, v: VehicleRef, cmd: MavCmd) -> CommandTicket {
+        CommandTicket {
+            command: cmd as u32,
+            ack_seq_before: self
+                .vehicles
+                .lock()
+                .unwrap()
+                .acks
+                .get(&(v.link_id, v.system_id, cmd as u32))
+                .map_or(0, |(_, s)| *s),
+        }
+    }
+
+    fn send_command_long(
+        &self,
+        v: VehicleRef,
+        cmd: MavCmd,
+        p: [f32; 7],
+    ) -> Result<CommandTicket, LinkError> {
+        let ticket = self.command_ticket(v, cmd);
+        self.send(
+            v.link_id,
+            &MavMessage::COMMAND_LONG(COMMAND_LONG_DATA {
+                param1: p[0],
+                param2: p[1],
+                param3: p[2],
+                param4: p[3],
+                param5: p[4],
+                param6: p[5],
+                param7: p[6],
+                command: cmd,
+                target_system: v.system_id,
+                target_component: v.component_id,
+                confirmation: 0,
+            }),
+        )?;
+        Ok(ticket)
+    }
+
+    /// Arms (`true`) or disarms (`false`) the vehicle. Never forces.
+    pub fn arm(&self, v: VehicleRef, arm: bool) -> Result<CommandTicket, LinkError> {
+        let flag = if arm { 1.0 } else { 0.0 };
+        self.send_command_long(
+            v,
+            MavCmd::MAV_CMD_COMPONENT_ARM_DISARM,
+            [flag, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+    }
+
+    /// Requests a flight mode by ArduPilot custom mode number.
+    pub fn set_mode(&self, v: VehicleRef, custom_mode: u32) -> Result<CommandTicket, LinkError> {
+        self.send_command_long(
+            v,
+            MavCmd::MAV_CMD_DO_SET_MODE,
+            [1.0, custom_mode as f32, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+    }
+
+    /// Copter takeoff to `altitude_m` above the home/takeoff point (vehicle must be armed in GUIDED).
+    pub fn takeoff(&self, v: VehicleRef, altitude_m: f32) -> Result<CommandTicket, LinkError> {
+        self.send_command_long(
+            v,
+            MavCmd::MAV_CMD_NAV_TAKEOFF,
+            [0.0, 0.0, 0.0, f32::NAN, 0.0, 0.0, altitude_m],
+        )
+    }
+
+    /// Guided-mode goto: lat/lon in degrees, altitude in metres above home.
+    pub fn goto(
+        &self,
+        v: VehicleRef,
+        lat_deg: f64,
+        lon_deg: f64,
+        alt_rel_m: f32,
+    ) -> Result<CommandTicket, LinkError> {
+        let ticket = self.command_ticket(v, MavCmd::MAV_CMD_DO_REPOSITION);
+        self.send(
+            v.link_id,
+            &MavMessage::COMMAND_INT(COMMAND_INT_DATA {
+                param1: -1.0,
+                param2: 0.0,
+                param3: 0.0,
+                param4: f32::NAN,
+                x: (lat_deg * 1e7).round() as i32,
+                y: (lon_deg * 1e7).round() as i32,
+                z: alt_rel_m,
+                command: MavCmd::MAV_CMD_DO_REPOSITION,
+                target_system: v.system_id,
+                target_component: v.component_id,
+                frame: MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT,
+                current: 0,
+                autocontinue: 0,
+            }),
+        )?;
+        Ok(ticket)
+    }
+
+    /// The vehicle's answer to a command, if it has arrived (e.g. `MAV_RESULT_ACCEPTED`).
+    pub fn command_result(&self, v: VehicleRef, t: CommandTicket) -> Option<String> {
+        self.vehicles
+            .lock()
+            .unwrap()
+            .acks
+            .get(&(v.link_id, v.system_id, t.command))
+            .filter(|(_, s)| *s > t.ack_seq_before)
+            .map(|(r, _)| r.clone())
+    }
+
+    /// Recent STATUSTEXT messages from the vehicle, oldest first.
+    pub fn status_texts(&self, v: VehicleRef, max: usize) -> Vec<StatusText> {
+        let st = self.vehicles.lock().unwrap();
+        let Some(q) = st.status_texts.get(&(v.link_id, v.system_id)) else {
+            return Vec::new();
+        };
+        let skip = q.len().saturating_sub(max);
+        q.iter().skip(skip).cloned().collect()
+    }
+
+    /// Sequence number of the newest STATUSTEXT (0 if none).
+    pub fn status_text_seq(&self, v: VehicleRef) -> u64 {
+        self.vehicles
+            .lock()
+            .unwrap()
+            .status_texts
+            .get(&(v.link_id, v.system_id))
+            .and_then(|q| q.back())
+            .map_or(0, |t| t.seq)
+    }
+
     /// Returns a snapshot of all known vehicles (autopilots seen via heartbeat).
     pub fn vehicles(&self) -> Vec<Vehicle> {
         let mut v: Vec<_> = self
@@ -715,6 +870,32 @@ fn spawn_reader(
                 }
                 let is_vehicle = node.n.kind == "vehicle";
 
+                let from_autopilot = st
+                    .vehicles
+                    .get(&(link_id, sysid))
+                    .is_some_and(|t| t.v.component_id == hdr.component_id);
+                if let (MavMessage::COMMAND_ACK(a), true) = (&msg, from_autopilot) {
+                    st.ack_seq += 1;
+                    let seq = st.ack_seq;
+                    st.acks.insert(
+                        (link_id, sysid, a.command as u32),
+                        (format!("{:?}", a.result), seq),
+                    );
+                }
+                if let (MavMessage::STATUSTEXT(t), true) = (&msg, from_autopilot) {
+                    let text = t.text.to_str().unwrap_or_default().to_string();
+                    st.text_seq += 1;
+                    let seq = st.text_seq;
+                    let q = st.status_texts.entry((link_id, sysid)).or_default();
+                    q.push_back(StatusText {
+                        seq,
+                        severity: format!("{:?}", t.severity),
+                        text,
+                    });
+                    while q.len() > 100 {
+                        q.pop_front();
+                    }
+                }
                 if let MavMessage::PARAM_VALUE(p) = &msg {
                     if st
                         .vehicles
