@@ -128,8 +128,10 @@ async fn wait_for_arrival(
 }
 
 /// Where a move along the vehicle's own axes would end, as metres north,
-/// east and down of where the position estimate started. Refused when that
-/// is outside the limits or the vehicle's position and heading are not known.
+/// east and down of where the position estimate started. Altitude limits are
+/// checked above home (`global.alt_rel_m`), while the returned target stays in
+/// the EKF-origin local frame. Refused when outside the limits or when the
+/// vehicle's position or heading is not known.
 fn check_body_offset(
     ctx: &SkillContext,
     tool: &str,
@@ -138,18 +140,17 @@ fn check_body_offset(
     right_m: f32,
     up_m: f32,
 ) -> Result<(f32, f32, f32), SkillError> {
-    require_live(tool, state)?;
-    let (Some(local), Some(attitude)) = (&state.local, &state.attitude) else {
-        return Err(refused(tool, "the vehicle has no position estimate yet"));
+    let (global, local) = recent_position(tool, state)?;
+    let Some(attitude) = &state.attitude else {
+        return Err(refused(tool, "the vehicle has no heading yet"));
     };
-    require_recent(tool, "position", local.age_s)?;
     require_recent(tool, "heading", attitude.age_s)?;
 
     let yaw = attitude.yaw_deg.to_radians();
     let north_m = local.north_m + forward_m * yaw.cos() - right_m * yaw.sin();
     let east_m = local.east_m + forward_m * yaw.sin() + right_m * yaw.cos();
     let down_m = local.down_m - up_m;
-    ctx.safety.check_altitude(tool, -down_m)?;
+    ctx.safety.check_altitude(tool, global.alt_rel_m + up_m)?;
     ctx.safety.check_distance(tool, north_m.hypot(east_m))?;
     Ok((north_m, east_m, down_m))
 }
@@ -173,8 +174,17 @@ fn velocity_stop_reason(ctx: &SkillContext, state: &VehicleState) -> Option<Stri
     else {
         return Some("the vehicle's position stopped arriving".to_owned());
     };
-    if let Some(max) = limits.max_altitude_m.filter(|max| -local.down_m > *max) {
-        return Some(format!("it passed the server's altitude limit of {max} m"));
+    if let Some(max) = limits.max_altitude_m {
+        let Some(global) = state
+            .global
+            .as_ref()
+            .filter(|g| g.age_s <= MAX_POSITION_AGE_S)
+        else {
+            return Some("the vehicle's position stopped arriving".to_owned());
+        };
+        if global.alt_rel_m > max {
+            return Some(format!("it passed the server's altitude limit of {max} m"));
+        }
     }
     let from_start_m = local.north_m.hypot(local.east_m);
     if let Some(max) = limits.max_distance_m.filter(|max| from_start_m > *max) {
@@ -613,7 +623,7 @@ impl Skill for MoveRelative {
                 its own axes: forward, right and up. The Copter must be armed and in GUIDED. \
                 Waits for the move to finish and reports the distance left if it has not. \
                 Moves that would end above the server's altitude limit, at or below \
-                the height it started from, or beyond its distance limit are refused.",
+                home, or beyond its distance limit are refused.",
             class: SafetyClass::Actuate,
             capability: Capability::Command,
         }
@@ -1420,5 +1430,181 @@ mod tests {
         assert_eq!(rover.actions(), vec!["set_mode HOLD"]);
         let text = refusal(fly(&rover, "land", json!({})).await);
         assert!(text.contains("not supported on a Rover"), "{text}");
+    }
+
+    /// A hovering Copter whose EKF origin height differs from home.
+    fn hovering_with_heights(alt_rel_m: f32, down_m: f32) -> FakeBackend {
+        let mut state = FakeBackend::default_state();
+        state.mode = "GUIDED".to_owned();
+        state.armed = true;
+        state.flying = true;
+        state.global = Some(GlobalPosition {
+            lat_deg: -35.363_262,
+            lon_deg: 149.165_237,
+            alt_amsl_m: 594.0,
+            alt_rel_m,
+            age_s: 0.0,
+        });
+        state.local = Some(LocalPosition {
+            north_m: 0.0,
+            east_m: 0.0,
+            down_m,
+            age_s: 0.0,
+        });
+        state.attitude = Some(Attitude {
+            roll_deg: 0.0,
+            pitch_deg: 0.0,
+            yaw_deg: 90.0,
+            age_s: 0.0,
+        });
+        FakeBackend::new().with_state(state)
+    }
+
+    #[tokio::test]
+    async fn relative_move_altitude_limit_uses_height_above_home() {
+        // Home 40 m below the EKF origin: 10 m above home, 30 m below the origin.
+        let origin_above_home = hovering_with_heights(10.0, 30.0);
+        let text = refusal(fly(&origin_above_home, "move_relative", json!({"up_m": 55})).await);
+        assert!(text.contains("altitude limit of 30 m"), "{text}");
+        let text = refusal(fly(&origin_above_home, "move_relative", json!({"up_m": 25})).await);
+        assert!(text.contains("altitude limit of 30 m"), "{text}");
+        assert!(origin_above_home.actions().is_empty());
+
+        // Home 20 m above the EKF origin: descending 15 m reaches home height (0 m).
+        let origin_below_home = hovering_with_heights(15.0, -35.0);
+        let text = refusal(fly(&origin_below_home, "move_relative", json!({"up_m": -15})).await);
+        assert!(text.contains("above 0 m"), "{text}");
+        assert!(origin_below_home.actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn relative_move_requires_recent_global_position() {
+        let mut no_global = ap_mcp_core::VehicleBackend::state(&hovering(), None)
+            .await
+            .unwrap();
+        no_global.global = None;
+        let no_global = FakeBackend::new().with_state(no_global);
+        let text = refusal(fly(&no_global, "move_relative", json!({"forward_m": 5})).await);
+        assert!(text.contains("no position estimate"), "{text}");
+        assert!(no_global.actions().is_empty());
+
+        let mut old_global = ap_mcp_core::VehicleBackend::state(&hovering(), None)
+            .await
+            .unwrap();
+        old_global.global.as_mut().unwrap().age_s = 12.0;
+        let old_global = FakeBackend::new().with_state(old_global);
+        let text = refusal(fly(&old_global, "move_relative", json!({"forward_m": 5})).await);
+        assert!(text.contains("12 s old"), "{text}");
+        assert!(old_global.actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn relative_move_is_not_refused_when_ekf_origin_differs_from_home() {
+        // Home 20 m above the EKF origin: 15 m above home is inside the 30 m limit
+        // even though -down_m is 35 m above the EKF origin.
+        let origin_below_home = hovering_with_heights(15.0, -35.0);
+        let out = fly(&origin_below_home, "move_relative", json!({"forward_m": 5})).await;
+        assert!(out.is_ok(), "{out:?}");
+
+        // Home 40 m below the EKF origin: 10 m above home is above 0 m even though
+        // down_m is positive (+30 m). Check both limited and default (uncapped) safety,
+        // because check_altitude enforces > 0 m even when max_altitude_m is None.
+        let origin_above_home = hovering_with_heights(10.0, 30.0);
+        let out = fly(&origin_above_home, "move_relative", json!({"forward_m": 5})).await;
+        assert!(out.is_ok(), "{out:?}");
+        let out = call_with(
+            &origin_above_home,
+            Safety::default(),
+            "move_relative",
+            json!({"forward_m": 5}),
+        )
+        .await;
+        assert!(out.is_ok(), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn velocity_altitude_is_measured_above_home() {
+        // Pre-flight check via check_body_offset: climbing 50 m reaches 60 m above home.
+        let origin_above_home = hovering_with_heights(10.0, 30.0);
+        let args = json!({"up_m_s": 10, "duration_s": 5});
+        let text = refusal(fly(&origin_above_home, "move_velocity", args).await);
+        assert!(text.contains("altitude limit of 30 m"), "{text}");
+        assert!(origin_above_home.actions().is_empty());
+
+        // Home 20 m above the EKF origin: 15 m above home stays inside the 30 m limit.
+        let origin_below_home = hovering_with_heights(15.0, -35.0);
+        let args = json!({"forward_m_s": 1, "duration_s": 0.4});
+        let out = fly(&origin_below_home, "move_velocity", args)
+            .await
+            .unwrap();
+        assert!(
+            out.summary.starts_with("Flew for 0.4 s and stopped"),
+            "{}",
+            out.summary
+        );
+
+        // In-flight climb past 30 m above home stops even when down_m stays positive.
+        // Wait until the first nonzero velocity command is recorded before climbing.
+        let climbing = hovering_with_heights(10.0, 30.0);
+        let changer = climbing.clone();
+        tokio::spawn(async move {
+            while !changer.actions().iter().any(|a| a == "set_velocity 1 0 -1") {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let mut state = ap_mcp_core::VehicleBackend::state(&changer, None)
+                .await
+                .unwrap();
+            state.global.as_mut().unwrap().alt_rel_m = 31.0;
+            state.local.as_mut().unwrap().down_m = 9.0;
+            changer.with_state(state);
+        });
+        let args = json!({"forward_m_s": 1, "up_m_s": 1, "duration_s": 5});
+        let out = fly(&climbing, "move_velocity", args).await.unwrap();
+        assert!(
+            out.summary.contains("altitude limit of 30 m"),
+            "{}",
+            out.summary
+        );
+        let sent = velocities(&climbing);
+        let (stop, moving) = sent.split_last().unwrap();
+        assert_eq!(stop, "set_velocity 0 0 0");
+        assert!(
+            moving.iter().any(|a| a == "set_velocity 1 0 -1"),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn velocity_stop_reason_checks_global_altitude_only_when_limited() {
+        let make_ctx = |safety| ap_mcp_core::SkillContext {
+            backend: std::sync::Arc::new(FakeBackend::new()),
+            safety,
+            motion_wait: std::time::Duration::ZERO,
+        };
+        let limited_ctx = make_ctx(flight());
+        let uncapped_ctx = make_ctx(Safety::default());
+
+        let mut state = ap_mcp_core::VehicleBackend::state(&hovering_with_heights(31.0, 9.0), None)
+            .await
+            .unwrap();
+        let reason = super::velocity_stop_reason(&limited_ctx, &state).unwrap();
+        assert!(reason.contains("altitude limit of 30 m"), "{reason}");
+
+        // Under the limit above home, even though -down_m (35 m) exceeds 30 m.
+        state.global.as_mut().unwrap().alt_rel_m = 15.0;
+        state.local.as_mut().unwrap().down_m = -35.0;
+        assert_eq!(super::velocity_stop_reason(&limited_ctx, &state), None);
+
+        // Stale or missing global stops velocity flight when an altitude limit is set,
+        // but does not abort uncapped flight while local position is fresh.
+        state.global.as_mut().unwrap().age_s = 10.0;
+        let reason = super::velocity_stop_reason(&limited_ctx, &state).unwrap();
+        assert!(reason.contains("position stopped arriving"), "{reason}");
+        assert_eq!(super::velocity_stop_reason(&uncapped_ctx, &state), None);
+
+        state.global = None;
+        let reason = super::velocity_stop_reason(&limited_ctx, &state).unwrap();
+        assert!(reason.contains("position stopped arriving"), "{reason}");
+        assert_eq!(super::velocity_stop_reason(&uncapped_ctx, &state), None);
     }
 }
