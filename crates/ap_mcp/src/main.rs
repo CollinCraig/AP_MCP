@@ -28,6 +28,13 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let options = cli.mavlink_options().map_err(anyhow::Error::msg)?;
+    if cli.max_distance_m.is_some() && cli.telemetry_hz <= 0.0 {
+        tracing::warn!(
+            "--max-distance-m is measured from the vehicle's home, which --telemetry-hz 0 \
+             does not keep asking for; movement will be refused unless something else keeps \
+             HOME_POSITION arriving on this link"
+        );
+    }
     let backend = MavlinkBackend::spawn(options).context("starting the MAVLink link")?;
     let docs = Arc::new(ParamDocs::new(cli.doc_source()));
     let registry = builtin_registry(docs).context("building the skill registry")?;

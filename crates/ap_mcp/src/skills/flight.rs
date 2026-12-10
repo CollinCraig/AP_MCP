@@ -11,8 +11,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::common::{
-    ALTITUDE_TOLERANCE_M, AUTO, MAX_POSITION_AGE_S, SETTLE_WAIT, VehicleArgs, offset_m, outcome,
-    recent_position, refused, require_live, require_recent, wait_for_state,
+    ALTITUDE_TOLERANCE_M, AUTO, MAX_POSITION_AGE_S, SETTLE_WAIT, VehicleArgs,
+    check_distance_from_home, home_is_current, offset_m, outcome, recent_position, refused,
+    require_live, require_recent, wait_for_state,
 };
 
 /// The mode in which a Copter accepts movement commands.
@@ -128,10 +129,11 @@ async fn wait_for_arrival(
 }
 
 /// Where a move along the vehicle's own axes would end, as metres north,
-/// east and down of where the position estimate started. Altitude limits are
-/// checked above home (`global.alt_rel_m`), while the returned target stays in
-/// the EKF-origin local frame. Refused when outside the limits or when the
-/// vehicle's position or heading is not known.
+/// east and down of where the position estimate started. The altitude limit is
+/// checked above home (`global.alt_rel_m`) and the distance limit from home,
+/// while the returned target stays in the EKF-origin local frame. Refused when
+/// outside the limits, when the vehicle's position or heading is not known, or,
+/// with a distance limit, when its home is not known.
 fn check_body_offset(
     ctx: &SkillContext,
     tool: &str,
@@ -147,12 +149,23 @@ fn check_body_offset(
     require_recent(tool, "heading", attitude.age_s)?;
 
     let yaw = attitude.yaw_deg.to_radians();
-    let north_m = local.north_m + forward_m * yaw.cos() - right_m * yaw.sin();
-    let east_m = local.east_m + forward_m * yaw.sin() + right_m * yaw.cos();
-    let down_m = local.down_m - up_m;
+    let step_north_m = forward_m * yaw.cos() - right_m * yaw.sin();
+    let step_east_m = forward_m * yaw.sin() + right_m * yaw.cos();
     ctx.safety.check_altitude(tool, global.alt_rel_m + up_m)?;
-    ctx.safety.check_distance(tool, north_m.hypot(east_m))?;
-    Ok((north_m, east_m, down_m))
+    let here = (global.lat_deg, global.lon_deg);
+    check_distance_from_home(ctx, tool, state, here, (step_north_m, step_east_m), 0.0)?;
+    let target = (
+        local.north_m + step_north_m,
+        local.east_m + step_east_m,
+        local.down_m - up_m,
+    );
+    if ![target.0, target.1, target.2].iter().all(|m| m.is_finite()) {
+        return Err(refused(
+            tool,
+            "the vehicle's local position is not a number",
+        ));
+    }
+    Ok(target)
 }
 
 /// Why a velocity that is being flown must stop now, if it must.
@@ -167,28 +180,37 @@ fn velocity_stop_reason(ctx: &SkillContext, state: &VehicleState) -> Option<Stri
     if !state.armed {
         return Some("the vehicle disarmed".to_owned());
     }
-    let Some(local) = state
-        .local
-        .as_ref()
-        .filter(|l| l.age_s <= MAX_POSITION_AGE_S)
-    else {
+    let fresh = |age_s: f32| age_s <= MAX_POSITION_AGE_S;
+    if !state.local.as_ref().is_some_and(|l| fresh(l.age_s)) {
+        return Some("the vehicle's position stopped arriving".to_owned());
+    }
+    if limits.max_altitude_m.is_none() && limits.max_distance_m.is_none() {
+        return None;
+    }
+    let Some(global) = state.global.as_ref().filter(|g| fresh(g.age_s)) else {
         return Some("the vehicle's position stopped arriving".to_owned());
     };
-    if let Some(max) = limits.max_altitude_m {
-        let Some(global) = state
-            .global
-            .as_ref()
-            .filter(|g| g.age_s <= MAX_POSITION_AGE_S)
-        else {
-            return Some("the vehicle's position stopped arriving".to_owned());
-        };
-        if global.alt_rel_m > max {
-            return Some(format!("it passed the server's altitude limit of {max} m"));
-        }
+    if let Some(max) = limits.max_altitude_m.filter(|max| global.alt_rel_m > *max) {
+        return Some(format!("it passed the server's altitude limit of {max} m"));
     }
-    let from_start_m = local.north_m.hypot(local.east_m);
-    if let Some(max) = limits.max_distance_m.filter(|max| from_start_m > *max) {
-        return Some(format!("it passed the server's distance limit of {max} m"));
+    if let Some(max) = limits.max_distance_m {
+        let Some(home) = &state.home else {
+            return Some("the vehicle's home position is not known".to_owned());
+        };
+        if !home_is_current(home) {
+            return Some("the vehicle's home position stopped arriving".to_owned());
+        }
+        let (north_m, east_m) = offset_m(
+            (home.lat_deg, home.lon_deg),
+            (global.lat_deg, global.lon_deg),
+        );
+        let from_home_m = north_m.hypot(east_m);
+        if from_home_m.is_nan() {
+            return Some("its distance from home is not a number".to_owned());
+        }
+        if from_home_m > max {
+            return Some(format!("it passed the server's distance limit of {max} m"));
+        }
     }
     None
 }
@@ -558,13 +580,10 @@ impl Skill for Goto {
         ctx.safety.check_altitude(Self::NAME, args.alt_rel_m)?;
         let state = ctx.backend.state(args.system_id).await?;
         require_guided_flight(Self::NAME, &state)?;
-        let (global, local) = recent_position(Self::NAME, &state)?;
+        recent_position(Self::NAME, &state)?;
 
         let destination = (args.lat_deg, args.lon_deg);
-        let (north_m, east_m) = offset_m((global.lat_deg, global.lon_deg), destination);
-        // The limit is measured from where the position estimate started.
-        let from_start_m = (local.north_m + north_m).hypot(local.east_m + east_m);
-        ctx.safety.check_distance(Self::NAME, from_start_m)?;
+        check_distance_from_home(ctx, Self::NAME, &state, destination, (0.0, 0.0), 0.0)?;
 
         let target = MoveTarget::Global {
             lat_deg: args.lat_deg,
@@ -1024,10 +1043,22 @@ mod tests {
     };
     use serde_json::json;
 
-    use crate::skills::common::testing::{call_with, flight, fly, read_only};
+    use crate::skills::common::MAX_HOME_AGE_S;
+    use crate::skills::common::testing::{call_with, flight, fly, home_south_of, read_only};
 
-    /// A Copter hovering 10 m above its start point, armed and in GUIDED.
+    /// A Copter hovering 10 m above home, which is where its position estimate
+    /// started, armed and in GUIDED, facing east.
     fn hovering() -> FakeBackend {
+        hovering_north_of(0.0, 0.0)
+    }
+
+    /// As [`hovering`], `from_home_m` metres north of home and `from_origin_m`
+    /// metres north of where its position estimate started.
+    fn hovering_north_of(from_home_m: f32, from_origin_m: f32) -> FakeBackend {
+        FakeBackend::new().with_state(hovering_state(from_home_m, from_origin_m))
+    }
+
+    fn hovering_state(from_home_m: f32, from_origin_m: f32) -> ap_mcp_core::VehicleState {
         let mut state = FakeBackend::default_state();
         state.mode = "GUIDED".to_owned();
         state.armed = true;
@@ -1039,8 +1070,9 @@ mod tests {
             alt_rel_m: 10.0,
             age_s: 0.0,
         });
+        state.home = state.global.as_ref().map(|g| home_south_of(g, from_home_m));
         state.local = Some(LocalPosition {
-            north_m: 0.0,
+            north_m: from_origin_m,
             east_m: 0.0,
             down_m: -10.0,
             age_s: 0.0,
@@ -1051,7 +1083,7 @@ mod tests {
             yaw_deg: 90.0,
             age_s: 0.0,
         });
-        FakeBackend::new().with_state(state)
+        state
     }
 
     fn refusal(result: Result<ap_mcp_core::SkillOutput, SkillError>) -> String {
@@ -1183,7 +1215,7 @@ mod tests {
     #[tokio::test]
     async fn goto_flies_to_a_point_inside_the_limits() {
         let b = hovering();
-        // About 111 m north of the start point.
+        // About 111 m north of home.
         let args = json!({"lat_deg": -35.362_262, "lon_deg": 149.165_237, "alt_rel_m": 20});
         let out = fly(&b, "goto", args).await.unwrap();
         assert!(
@@ -1197,7 +1229,7 @@ mod tests {
     #[tokio::test]
     async fn goto_refuses_a_point_beyond_the_distance_limit() {
         let b = hovering();
-        // About 333 m north of the start point.
+        // About 333 m north of home.
         let args = json!({"lat_deg": -35.360_262, "lon_deg": 149.165_237, "alt_rel_m": 20});
         let text = refusal(fly(&b, "goto", args).await);
         assert!(text.contains("distance limit of 200 m"), "{text}");
@@ -1205,15 +1237,115 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_distance_limit_is_measured_from_the_start_point_not_the_vehicle() {
-        // Already 150 m north of the start point; another 111 m north would pass the limit.
-        let b = hovering();
-        let mut state = ap_mcp_core::VehicleBackend::state(&b, None).await.unwrap();
-        state.local.as_mut().unwrap().north_m = 150.0;
-        let b = b.with_state(state);
+    async fn the_distance_limit_is_measured_from_home_not_the_vehicle() {
+        // Already 150 m north of home; another 111 m north would pass the limit.
+        let b = hovering_north_of(150.0, 150.0);
         let args = json!({"lat_deg": -35.362_262, "lon_deg": 149.165_237, "alt_rel_m": 20});
         let text = refusal(fly(&b, "goto", args).await);
         assert!(text.contains("distance limit"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_distance_limit_is_measured_from_home_not_the_ekf_origin() {
+        // About 111 m north of the vehicle.
+        let north = json!({"lat_deg": -35.362_262, "lon_deg": 149.165_237, "alt_rel_m": 20});
+        // Facing east, 150 m forward.
+        let east = json!({"forward_m": 150});
+
+        // At home, which is 150 m north of the EKF origin: both end inside 200 m of home.
+        let at_home = hovering_north_of(0.0, 150.0);
+        let out = fly(&at_home, "goto", north.clone()).await;
+        assert!(out.is_ok(), "{out:?}");
+        let at_home = hovering_north_of(0.0, 150.0);
+        let out = fly(&at_home, "move_relative", east.clone()).await;
+        assert!(out.is_ok(), "{out:?}");
+
+        // At the EKF origin, 150 m north of home: both end over 200 m from home.
+        let away = hovering_north_of(150.0, 0.0);
+        let text = refusal(fly(&away, "goto", north).await);
+        assert!(text.contains("from home"), "{text}");
+        let text = refusal(fly(&away, "move_relative", east).await);
+        assert!(text.contains("distance limit of 200 m"), "{text}");
+        let fast_east = json!({"forward_m_s": 10, "duration_s": 15});
+        let text = refusal(fly(&away, "move_velocity", fast_east).await);
+        assert!(text.contains("distance limit of 200 m"), "{text}");
+        assert!(away.actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_home_a_distance_limit_refuses_movement() {
+        let mut state = hovering_state(0.0, 0.0);
+        state.home = None;
+        let b = FakeBackend::new().with_state(state.clone());
+        for (tool, args) in [
+            (
+                "goto",
+                json!({"lat_deg": -35.363_262, "lon_deg": 149.165_237, "alt_rel_m": 10}),
+            ),
+            ("move_relative", json!({"forward_m": 5})),
+            ("move_velocity", json!({"forward_m_s": 1, "duration_s": 1})),
+        ] {
+            let text = refusal(fly(&b, tool, args).await);
+            assert!(text.contains("home position"), "{tool}: {text}");
+        }
+        assert!(b.actions().is_empty());
+
+        // Without a distance limit, home is not needed.
+        let b = FakeBackend::new().with_state(state);
+        let out = call_with(
+            &b,
+            Safety::default(),
+            "move_relative",
+            json!({"forward_m": 5}),
+        )
+        .await;
+        assert!(out.is_ok(), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn an_out_of_date_home_refuses_movement_with_a_distance_limit() {
+        let mut state = hovering_state(0.0, 0.0);
+        state.home.as_mut().unwrap().age_s = MAX_HOME_AGE_S + 1.0;
+        let b = FakeBackend::new().with_state(state.clone());
+        for (tool, args) in [
+            (
+                "goto",
+                json!({"lat_deg": -35.363_262, "lon_deg": 149.165_237, "alt_rel_m": 10}),
+            ),
+            ("move_relative", json!({"forward_m": 5})),
+            ("move_velocity", json!({"forward_m_s": 1, "duration_s": 1})),
+        ] {
+            let text = refusal(fly(&b, tool, args).await);
+            assert!(
+                text.contains("home position was last reported"),
+                "{tool}: {text}"
+            );
+        }
+        assert!(b.actions().is_empty());
+
+        // Without a distance limit, its age does not matter.
+        let b = FakeBackend::new().with_state(state);
+        let args = json!({"forward_m": 5});
+        let out = call_with(&b, Safety::default(), "move_relative", args).await;
+        assert!(out.is_ok(), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_relative_move_to_a_target_that_is_not_a_number_is_refused() {
+        // A heading that is not a number, with no home and no limits.
+        let mut no_heading = hovering_state(0.0, 0.0);
+        no_heading.home = None;
+        no_heading.attitude.as_mut().unwrap().yaw_deg = f32::NAN;
+        // A local position that is not a number, with home known and the limits set.
+        let mut no_local = hovering_state(0.0, 0.0);
+        no_local.local.as_mut().unwrap().north_m = f32::NAN;
+        for (state, safety) in [(no_heading, Safety::default()), (no_local, flight())] {
+            let b = FakeBackend::new().with_state(state);
+            let args = json!({"forward_m": 5});
+            let text = refusal(call_with(&b, safety, "move_relative", args).await);
+            assert!(text.contains("not a number"), "{text}");
+            assert!(b.actions().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1234,7 +1366,7 @@ mod tests {
     #[tokio::test]
     async fn a_relative_move_is_checked_where_it_would_end() {
         let b = hovering();
-        // Facing east, 250 m forward ends 250 m east of the start point.
+        // Facing east, 250 m forward ends 250 m east of home.
         let text = refusal(fly(&b, "move_relative", json!({"forward_m": 250})).await);
         assert!(text.contains("distance limit"), "{text}");
         let text = refusal(fly(&b, "move_relative", json!({"up_m": 25})).await);
@@ -1373,7 +1505,9 @@ mod tests {
             let mut state = ap_mcp_core::VehicleBackend::state(&changer, None)
                 .await
                 .unwrap();
-            state.local.as_mut().unwrap().east_m = 201.0;
+            // 201 m north of home, where the position estimate also started.
+            state.home = state.global.as_ref().map(|g| home_south_of(g, 201.0));
+            state.local.as_mut().unwrap().north_m = 201.0;
             changer.with_state(state);
         });
         let args = json!({"forward_m_s": 1, "duration_s": 20});
@@ -1393,7 +1527,7 @@ mod tests {
         assert!(text.contains("speed limit of 10 m/s"), "{text}");
         let text = refuse(json!({"duration_s": 1})).await;
         assert!(text.contains("above 0"), "{text}");
-        // Facing east, 10 m/s for 25 s ends 250 m east of the start point.
+        // Facing east, 10 m/s for 25 s ends 250 m east of home.
         let text = refuse(json!({"forward_m_s": 10, "duration_s": 25})).await;
         assert!(text.contains("distance limit"), "{text}");
         let text = refuse(json!({"up_m_s": 2, "duration_s": 15})).await;
@@ -1445,6 +1579,7 @@ mod tests {
             alt_rel_m,
             age_s: 0.0,
         });
+        state.home = state.global.as_ref().map(|g| home_south_of(g, 0.0));
         state.local = Some(LocalPosition {
             north_m: 0.0,
             east_m: 0.0,
@@ -1605,6 +1740,65 @@ mod tests {
         state.global = None;
         let reason = super::velocity_stop_reason(&limited_ctx, &state).unwrap();
         assert!(reason.contains("position stopped arriving"), "{reason}");
+        assert_eq!(super::velocity_stop_reason(&uncapped_ctx, &state), None);
+    }
+
+    #[test]
+    fn velocity_stop_reason_measures_distance_from_home() {
+        let make_ctx = |safety| ap_mcp_core::SkillContext {
+            backend: std::sync::Arc::new(FakeBackend::new()),
+            safety,
+            motion_wait: std::time::Duration::ZERO,
+        };
+        let limited_ctx = make_ctx(flight());
+        let uncapped_ctx = make_ctx(Safety::default());
+        let distance_only_ctx = make_ctx(Safety {
+            limits: Limits {
+                max_distance_m: Some(200.0),
+                ..Limits::default()
+            },
+            ..Safety::default()
+        });
+
+        // 150 m north of home, at the EKF origin: inside the limit.
+        let mut state = hovering_state(150.0, 0.0);
+        assert_eq!(super::velocity_stop_reason(&limited_ctx, &state), None);
+
+        // 201 m north of home, still near the EKF origin: past the limit.
+        state.home = state.global.as_ref().map(|g| home_south_of(g, 201.0));
+        let reason = super::velocity_stop_reason(&limited_ctx, &state).unwrap();
+        assert!(reason.contains("distance limit of 200 m"), "{reason}");
+
+        // At home, 250 m north of the EKF origin: inside the limit.
+        let mut state = hovering_state(0.0, 250.0);
+        assert_eq!(super::velocity_stop_reason(&limited_ctx, &state), None);
+
+        // A distance limit alone needs a recent global position too.
+        state.global.as_mut().unwrap().age_s = 10.0;
+        let reason = super::velocity_stop_reason(&distance_only_ctx, &state).unwrap();
+        assert!(reason.contains("position stopped arriving"), "{reason}");
+        state.global.as_mut().unwrap().age_s = 0.0;
+
+        // A distance that is not a number cannot be judged inside the limit.
+        state.global.as_mut().unwrap().lat_deg = f64::NAN;
+        let reason = super::velocity_stop_reason(&distance_only_ctx, &state).unwrap();
+        assert!(reason.contains("not a number"), "{reason}");
+        state.global.as_mut().unwrap().lat_deg = state.home.as_ref().unwrap().lat_deg;
+
+        // A home that has stopped arriving cannot be trusted.
+        state.home.as_mut().unwrap().age_s = MAX_HOME_AGE_S + 1.0;
+        let reason = super::velocity_stop_reason(&distance_only_ctx, &state).unwrap();
+        assert!(
+            reason.contains("home position stopped arriving"),
+            "{reason}"
+        );
+        assert_eq!(super::velocity_stop_reason(&uncapped_ctx, &state), None);
+        state.home.as_mut().unwrap().age_s = 0.0;
+
+        // Without a home the limit cannot be judged, so a limited flight stops.
+        state.home = None;
+        let reason = super::velocity_stop_reason(&limited_ctx, &state).unwrap();
+        assert!(reason.contains("home position"), "{reason}");
         assert_eq!(super::velocity_stop_reason(&uncapped_ctx, &state), None);
     }
 }

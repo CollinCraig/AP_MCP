@@ -31,7 +31,29 @@ const TELEMETRY_MESSAGE_IDS: &[u32] = &[
     ap::ATTITUDE_DATA::ID,
     ap::SYS_STATUS_DATA::ID,
     ap::GPS_RAW_INT_DATA::ID,
+    ap::HOME_POSITION_DATA::ID,
 ];
+/// Home rarely changes, so it is asked for no faster than this. When home is
+/// kept current it is asked for at exactly this rate, whatever the configured
+/// rate, because the distance limit relies on it arriving this often.
+const HOME_POSITION_HZ: f32 = 1.0;
+/// When home is kept current and has not arrived for this long, it is asked for
+/// again: a vehicle that reboots forgets the request. The wait doubles after each
+/// request that goes unanswered, as it does while the vehicle has no home yet, up
+/// to `HOME_REQUEST_MAX_WAIT`.
+const HOME_REQUEST_FIRST_WAIT: Duration = Duration::from_secs(3);
+const HOME_REQUEST_MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// The rate to ask for one telemetry message at, given the configured rate.
+fn request_rate_hz(message_id: u32, telemetry_hz: f32, keep_home_current: bool) -> f32 {
+    if message_id != ap::HOME_POSITION_DATA::ID {
+        telemetry_hz
+    } else if keep_home_current {
+        HOME_POSITION_HZ
+    } else {
+        telemetry_hz.min(HOME_POSITION_HZ)
+    }
+}
 
 type Connection = AsyncConnection<MavMessage>;
 
@@ -210,10 +232,30 @@ impl Link {
         }
     }
 
+    /// Asks a vehicle once for its home, which arrives as a `HOME_POSITION` if it
+    /// has one. This is for a vehicle whose home was set before it was heard.
+    async fn request_home(&self, system: u8, component: u8) {
+        let command = MavMessage::COMMAND_LONG(ap::COMMAND_LONG_DATA {
+            target_system: system,
+            target_component: component,
+            command: ap::MavCmd::MAV_CMD_REQUEST_MESSAGE,
+            param1: ap::HOME_POSITION_DATA::ID as f32,
+            ..Default::default()
+        });
+        if let Err(e) = self.send(&command).await {
+            tracing::warn!("could not ask system {system} for its home: {e}");
+        }
+    }
+
     /// Asks a vehicle to stream the given messages at the configured rate.
     async fn request_telemetry(&self, system: u8, component: u8, message_ids: &[u32]) {
-        let interval_us = MICROS_PER_SECOND / self.options.telemetry_hz;
         for &message_id in message_ids {
+            let rate_hz = request_rate_hz(
+                message_id,
+                self.options.telemetry_hz,
+                self.options.keep_home_current,
+            );
+            let interval_us = MICROS_PER_SECOND / rate_hz;
             let command = MavMessage::COMMAND_LONG(ap::COMMAND_LONG_DATA {
                 target_system: system,
                 target_component: component,
@@ -318,26 +360,44 @@ impl VersionCheck {
 }
 
 /// Decides which telemetry to ask one vehicle for. It listens first and asks only
-/// for what is missing, so a ground station's stream rates are left alone.
+/// for what is missing, so a ground station's stream rates are left alone. When
+/// home is kept current it is the exception: it is always asked for, which
+/// replaces any rate already set for it, and asked for again whenever it stops
+/// arriving.
 struct StreamCheck {
     /// True until the vehicle is first seen on this connection.
     new_connection: bool,
     /// When to compare what has arrived against what is wanted.
     due: Option<Instant>,
     seen: HashSet<u32>,
+    keep_home_current: bool,
+    /// When home last arrived or was last asked for, once it is being kept current.
+    home_heard_or_asked: Option<Instant>,
+    /// How long to wait for home before asking for it again.
+    home_wait: Duration,
 }
 
 impl StreamCheck {
-    fn new() -> Self {
+    fn new(keep_home_current: bool) -> Self {
         Self {
             new_connection: true,
             due: None,
             seen: HashSet::new(),
+            keep_home_current,
+            home_heard_or_asked: None,
+            home_wait: HOME_REQUEST_FIRST_WAIT,
         }
     }
 
+    /// Whether the listening period is over and home is being kept current, so
+    /// any further request is a repeat.
+    fn is_keeping_home_current(&self) -> bool {
+        self.home_heard_or_asked.is_some()
+    }
+
     /// Records one message from the vehicle and returns the telemetry
-    /// messages to request now, if the listening period has just ended.
+    /// messages to request now: those found missing when the listening period
+    /// ends, and home again whenever it has not arrived for a while.
     fn observe(
         &mut self,
         message_id: u32,
@@ -349,16 +409,33 @@ impl StreamCheck {
             self.new_connection = false;
             self.seen.clear();
             self.due = Some(now + delay);
+            self.home_heard_or_asked = None;
         }
         self.seen.insert(message_id);
+        if let Some(last) = self.home_heard_or_asked {
+            if message_id == ap::HOME_POSITION_DATA::ID {
+                self.home_heard_or_asked = Some(now);
+                self.home_wait = HOME_REQUEST_FIRST_WAIT;
+            } else if now.saturating_duration_since(last) >= self.home_wait {
+                self.home_heard_or_asked = Some(now);
+                self.home_wait = (self.home_wait * 2).min(HOME_REQUEST_MAX_WAIT);
+                return vec![ap::HOME_POSITION_DATA::ID];
+            }
+            return Vec::new();
+        }
         if self.due.is_none_or(|due| now < due) {
             return Vec::new();
         }
         self.due = None;
+        if self.keep_home_current {
+            self.home_heard_or_asked = Some(now);
+            self.home_wait = HOME_REQUEST_FIRST_WAIT;
+        }
+        let always_home = |id: u32| self.keep_home_current && id == ap::HOME_POSITION_DATA::ID;
         TELEMETRY_MESSAGE_IDS
             .iter()
             .copied()
-            .filter(|id| !self.seen.contains(id))
+            .filter(|id| always_home(*id) || !self.seen.contains(id))
             .collect()
     }
 }
@@ -366,6 +443,7 @@ impl StreamCheck {
 async fn read_until_error(link: &Link, connection: &Connection) -> MessageReadError {
     let mut streams: HashMap<u8, StreamCheck> = HashMap::new();
     let mut versions: HashMap<u8, VersionCheck> = HashMap::new();
+    let mut asked_for_home: HashSet<u8> = HashSet::new();
     loop {
         let (header, msg) = match connection.recv().await {
             Ok(received) => received,
@@ -396,6 +474,7 @@ async fn read_until_error(link: &Link, connection: &Connection) -> MessageReadEr
             // one that has returned may not be the same vehicle at all.
             if let Ok(system) = u8::try_from(header.system_id) {
                 link.forget_what_was_learned(Some(system)).await;
+                asked_for_home.remove(&system);
             }
         }
         if let Some((system, component)) = target
@@ -409,15 +488,26 @@ async fn read_until_error(link: &Link, connection: &Connection) -> MessageReadEr
             {
                 link.request_firmware_version(system, component).await;
             }
+            if asked_for_home.insert(system) {
+                link.request_home(system, component).await;
+            }
             if link.options.telemetry_hz > 0.0 {
                 let delay = link.options.stream_check_delay;
-                let check = streams.entry(system).or_insert_with(StreamCheck::new);
-                let missing = check.observe(msg.message_id(), appeared, now, delay);
-                if !missing.is_empty() {
-                    tracing::info!(
-                        "requesting telemetry messages {missing:?} from system {system}"
-                    );
-                    link.request_telemetry(system, component, &missing).await;
+                let keep_home_current = link.options.keep_home_current;
+                let check = streams
+                    .entry(system)
+                    .or_insert_with(|| StreamCheck::new(keep_home_current));
+                let repeat = check.is_keeping_home_current();
+                let to_request = check.observe(msg.message_id(), appeared, now, delay);
+                if !to_request.is_empty() {
+                    if repeat {
+                        tracing::debug!("asking system {system} for its home again");
+                    } else {
+                        tracing::info!(
+                            "requesting telemetry messages {to_request:?} from system {system}"
+                        );
+                    }
+                    link.request_telemetry(system, component, &to_request).await;
                 }
             }
         }
@@ -489,7 +579,7 @@ mod tests {
     fn telemetry_is_checked_once_after_the_listening_period() {
         let t = Instant::now();
         let delay = Duration::from_secs(2);
-        let mut check = StreamCheck::new();
+        let mut check = StreamCheck::new(true);
         let attitude = ap::ATTITUDE_DATA::ID;
         let heartbeat = ap::HEARTBEAT_DATA::ID;
 
@@ -499,9 +589,10 @@ mod tests {
                 .observe(attitude, false, t + Duration::from_secs(1), delay)
                 .is_empty()
         );
-        let missing = check.observe(heartbeat, false, t + Duration::from_secs(2), delay);
-        assert_eq!(missing.len(), TELEMETRY_MESSAGE_IDS.len() - 1);
-        assert!(!missing.contains(&attitude));
+        let to_request = check.observe(heartbeat, false, t + Duration::from_secs(2), delay);
+        assert_eq!(to_request.len(), TELEMETRY_MESSAGE_IDS.len() - 1);
+        assert!(!to_request.contains(&attitude));
+        assert!(to_request.contains(&ap::HOME_POSITION_DATA::ID));
         assert!(
             check
                 .observe(heartbeat, false, t + Duration::from_secs(3), delay)
@@ -510,17 +601,87 @@ mod tests {
     }
 
     #[test]
+    fn home_is_asked_for_even_when_it_has_already_arrived_if_kept_current() {
+        let t = Instant::now();
+        let delay = Duration::from_secs(2);
+        let home = ap::HOME_POSITION_DATA::ID;
+        let heartbeat = ap::HEARTBEAT_DATA::ID;
+
+        for keep_home_current in [true, false] {
+            let mut check = StreamCheck::new(keep_home_current);
+            check.observe(heartbeat, true, t, delay);
+            check.observe(home, false, t + Duration::from_secs(1), delay);
+            let to_request = check.observe(heartbeat, false, t + Duration::from_secs(2), delay);
+            assert_eq!(to_request.contains(&home), keep_home_current);
+            // Without a need to keep home current, it is never asked for again.
+            let later = t + Duration::from_secs(100);
+            let again = check.observe(heartbeat, false, later, delay);
+            assert_eq!(again.is_empty(), !keep_home_current);
+        }
+    }
+
+    #[test]
+    fn home_is_asked_for_again_when_it_stops_arriving() {
+        let t = Instant::now();
+        let at = |s: f32| t + Duration::from_secs_f32(s);
+        let delay = Duration::from_secs(2);
+        let mut check = StreamCheck::new(true);
+        let home = ap::HOME_POSITION_DATA::ID;
+        let heartbeat = ap::HEARTBEAT_DATA::ID;
+
+        check.observe(heartbeat, true, t, delay);
+        assert!(
+            check
+                .observe(heartbeat, false, at(2.0), delay)
+                .contains(&home)
+        );
+        // While it arrives once a second, it is not asked for again.
+        for s in [3.0, 4.0, 5.0, 6.0] {
+            assert!(check.observe(home, false, at(s), delay).is_empty());
+            assert!(
+                check
+                    .observe(heartbeat, false, at(s + 0.5), delay)
+                    .is_empty()
+            );
+        }
+        // Once it stops, as after a reboot, it is asked for again after 3 s, then
+        // after waits that double while it stays away.
+        assert!(check.observe(heartbeat, false, at(8.5), delay).is_empty());
+        assert_eq!(check.observe(heartbeat, false, at(9.5), delay), vec![home]);
+        assert!(check.observe(heartbeat, false, at(15.0), delay).is_empty());
+        assert_eq!(check.observe(heartbeat, false, at(15.6), delay), vec![home]);
+        assert!(check.observe(heartbeat, false, at(27.0), delay).is_empty());
+        assert_eq!(check.observe(heartbeat, false, at(27.7), delay), vec![home]);
+        // Once it arrives again, the wait starts again from 3 s.
+        assert!(check.observe(home, false, at(28.0), delay).is_empty());
+        assert_eq!(check.observe(heartbeat, false, at(31.1), delay), vec![home]);
+    }
+
+    #[test]
+    fn home_is_asked_for_at_most_once_a_second() {
+        let home = ap::HOME_POSITION_DATA::ID;
+        let attitude = ap::ATTITUDE_DATA::ID;
+        assert!(TELEMETRY_MESSAGE_IDS.contains(&home));
+        assert_eq!(request_rate_hz(attitude, 4.0, true), 4.0);
+        assert_eq!(request_rate_hz(home, 4.0, false), HOME_POSITION_HZ);
+        assert_eq!(request_rate_hz(home, 0.5, false), 0.5);
+        // Kept current, it is asked for once a second whatever the telemetry rate.
+        assert_eq!(request_rate_hz(home, 4.0, true), HOME_POSITION_HZ);
+        assert_eq!(request_rate_hz(home, 0.5, true), HOME_POSITION_HZ);
+    }
+
+    #[test]
     fn telemetry_is_checked_again_when_the_vehicle_comes_back() {
         let t = Instant::now();
         let delay = Duration::from_secs(2);
-        let mut check = StreamCheck::new();
+        let mut check = StreamCheck::new(true);
         let heartbeat = ap::HEARTBEAT_DATA::ID;
         check.observe(heartbeat, true, t, delay);
         check.observe(heartbeat, false, t + Duration::from_secs(2), delay);
 
         let back = t + Duration::from_secs(60);
         assert!(check.observe(heartbeat, true, back, delay).is_empty());
-        let missing = check.observe(heartbeat, false, back + delay, delay);
-        assert_eq!(missing.len(), TELEMETRY_MESSAGE_IDS.len());
+        let to_request = check.observe(heartbeat, false, back + delay, delay);
+        assert_eq!(to_request.len(), TELEMETRY_MESSAGE_IDS.len());
     }
 }

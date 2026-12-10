@@ -43,7 +43,8 @@ impl Skill for GetVehicleState {
             name: Self::NAME,
             description: "Read one vehicle's current state: flight mode, armed and flying flags, position \
                 (degrees; altitude in metres above sea level and relative to home), local \
-                position (metres north, east, down), attitude (degrees), battery, GPS and sensor health. \
+                position (metres north, east, down), home (degrees), attitude (degrees), \
+                battery, GPS and sensor health. \
                 Fields the vehicle has not reported yet are null. Each group has age_s, the \
                 seconds since it was last reported; treat a group more than a few seconds \
                 old as out of date. Check link_ok and \

@@ -9,7 +9,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::common::{AUTO, VehicleArgs, invalid_args, offset_m, recent_position, refused};
+use super::common::{
+    AUTO, VehicleArgs, check_distance_from_home, invalid_args, recent_position, refused,
+};
 
 /// `MAV_CMD` numbers and the names this server gives them. A command without
 /// a name here is given and shown by its number.
@@ -269,16 +271,14 @@ impl SetMission {
             0.0
         };
         if positioned && (has_position || radius_m > 0.0) {
-            let (global, local) = recent_position(Self::NAME, state)?;
+            let (global, _) = recent_position(Self::NAME, state)?;
             // With no position of its own, the item happens where the vehicle is.
-            let (north_m, east_m) = if has_position {
-                offset_m((global.lat_deg, global.lon_deg), (lat_deg, lon_deg))
+            let at = if has_position {
+                (lat_deg, lon_deg)
             } else {
-                (0.0, 0.0)
+                (global.lat_deg, global.lon_deg)
             };
-            let from_start_m = (local.north_m + north_m).hypot(local.east_m + east_m);
-            ctx.safety
-                .check_distance(Self::NAME, from_start_m + radius_m)?;
+            check_distance_from_home(ctx, Self::NAME, state, at, (0.0, 0.0), radius_m)?;
         }
         Ok(MissionItem {
             seq,
@@ -437,12 +437,21 @@ impl Skill for SetCurrentMissionItem {
 
 #[cfg(test)]
 mod tests {
-    use ap_mcp_core::{FakeBackend, GlobalPosition, LocalPosition, Safety, SkillError};
+    use ap_mcp_core::{
+        FakeBackend, GlobalPosition, LocalPosition, Safety, SkillError, VehicleState,
+    };
     use serde_json::json;
 
-    use crate::skills::common::testing::{call_with, fly};
+    use crate::skills::common::testing::{call_with, fly, home_south_of};
 
+    /// A vehicle on the ground at home, where its position estimate started.
     fn located() -> FakeBackend {
+        FakeBackend::new().with_state(located_state(0.0, 0.0))
+    }
+
+    /// As [`located`], `from_home_m` metres north of home and `from_origin_m`
+    /// metres north of where its position estimate started.
+    fn located_state(from_home_m: f32, from_origin_m: f32) -> VehicleState {
         let mut state = FakeBackend::default_state();
         state.global = Some(GlobalPosition {
             lat_deg: -35.363_262,
@@ -451,13 +460,14 @@ mod tests {
             alt_rel_m: 0.0,
             age_s: 0.0,
         });
+        state.home = state.global.as_ref().map(|g| home_south_of(g, from_home_m));
         state.local = Some(LocalPosition {
-            north_m: 0.0,
+            north_m: from_origin_m,
             east_m: 0.0,
             down_m: 0.0,
             age_s: 0.0,
         });
-        FakeBackend::new().with_state(state)
+        state
     }
 
     fn square() -> serde_json::Value {
@@ -503,6 +513,36 @@ mod tests {
         let e = fly(&b, "set_mission", too_far).await.unwrap_err();
         assert!(e.to_string().contains("distance limit"), "{e}");
         assert!(b.actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mission_distances_are_measured_from_home_not_the_ekf_origin() {
+        // About 111 m north of the vehicle.
+        let north = json!({"items": [
+            {"command": "WAYPOINT", "lat_deg": -35.362_262, "lon_deg": 149.165_237, "alt_m": 10}
+        ]});
+
+        // At home, which is 150 m north of the EKF origin: 111 m from home.
+        let at_home = FakeBackend::new().with_state(located_state(0.0, 150.0));
+        let out = fly(&at_home, "set_mission", north.clone()).await;
+        assert!(out.is_ok(), "{out:?}");
+
+        // At the EKF origin, 150 m north of home: 261 m from home.
+        let away = FakeBackend::new().with_state(located_state(150.0, 0.0));
+        let e = fly(&away, "set_mission", north.clone()).await.unwrap_err();
+        assert!(e.to_string().contains("distance limit of 200 m"), "{e}");
+
+        // Without a home the limit cannot be checked; without a limit it is not needed.
+        let mut state = located_state(0.0, 0.0);
+        state.home = None;
+        let no_home = FakeBackend::new().with_state(state);
+        let e = fly(&no_home, "set_mission", north.clone())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("home position"), "{e}");
+        assert!(away.actions().is_empty() && no_home.actions().is_empty());
+        let out = call_with(&no_home, Safety::default(), "set_mission", north).await;
+        assert!(out.is_ok(), "{out:?}");
     }
 
     #[tokio::test]

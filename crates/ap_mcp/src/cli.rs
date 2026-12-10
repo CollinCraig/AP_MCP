@@ -47,7 +47,7 @@ pub struct Cli {
     #[arg(long, value_parser = parse_positive)]
     pub max_altitude_m: Option<f32>,
 
-    /// Restriction: greatest distance from the start point a tool may ask for, in metres.
+    /// Restriction: greatest distance from home a tool may ask for, in metres.
     /// No limit unless set.
     #[arg(long, value_parser = parse_positive)]
     pub max_distance_m: Option<f32>,
@@ -115,6 +115,7 @@ impl Cli {
         }
         options.telemetry_hz = self.telemetry_hz;
         options.simulators_only = self.simulators_only;
+        options.keep_home_current = self.max_distance_m.is_some();
         Ok(options)
     }
 
@@ -209,6 +210,14 @@ mod tests {
             (250, 191)
         );
         assert!(!options.simulators_only);
+        assert!(!options.keep_home_current);
+        assert!(
+            parse(&["--max-distance-m", "100"])
+                .unwrap()
+                .mavlink_options()
+                .unwrap()
+                .keep_home_current
+        );
         assert_eq!(c.doc_source(), DocSource::Download);
         assert_eq!(c.motion_wait(), Duration::from_secs(30));
     }

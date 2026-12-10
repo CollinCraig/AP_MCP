@@ -5,6 +5,7 @@
 
 use std::future::Future;
 use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +38,11 @@ fn options(port: u16) -> MavlinkOptions {
 #[derive(Clone, Copy)]
 struct FakeConfig {
     streams_attitude: bool,
+    /// Whether its home is set. It then answers a request for home, and streams
+    /// home once asked to and once the test releases the stream.
+    has_home: bool,
+    /// Whether it also sends its home once on start, as ArduPilot does when home is set.
+    announces_home: bool,
     /// Whether it has the parameter only simulators have.
     simulator: bool,
     /// How it answers commands; `None` leaves them unanswered.
@@ -46,6 +52,8 @@ struct FakeConfig {
 /// Real hardware that never answers a command.
 const PLAIN: FakeConfig = FakeConfig {
     streams_attitude: false,
+    has_home: false,
+    announces_home: false,
     simulator: false,
     ack: None,
 };
@@ -53,6 +61,8 @@ const PLAIN: FakeConfig = FakeConfig {
 /// A simulator that accepts every command.
 const SIMULATOR: FakeConfig = FakeConfig {
     streams_attitude: false,
+    has_home: false,
+    announces_home: false,
     simulator: true,
     ack: Some(ap::MavResult::MAV_RESULT_ACCEPTED),
 };
@@ -70,6 +80,20 @@ fn is_housekeeping(command: ap::MavCmd) -> bool {
 struct FakeVehicle {
     _tasks: JoinSet<()>,
     received: Arc<Mutex<Vec<(MavHeader, ap::MavMessage)>>>,
+    /// Home as `(latitude, longitude)` in degE7.
+    home: Arc<Mutex<(i32, i32)>>,
+    /// Whether home may be streamed yet.
+    home_stream_released: Arc<AtomicBool>,
+}
+
+const FAKE_HOME: (i32, i32) = (-353_632_620, 1_491_652_370);
+
+fn home_message((latitude, longitude): (i32, i32)) -> ap::MavMessage {
+    ap::MavMessage::HOME_POSITION(ap::HOME_POSITION_DATA {
+        latitude,
+        longitude,
+        ..Default::default()
+    })
 }
 
 impl FakeVehicle {
@@ -79,9 +103,15 @@ impl FakeVehicle {
             .unwrap();
         let conn = Arc::new(conn);
         let received = Arc::new(Mutex::new(Vec::new()));
+        let home = Arc::new(Mutex::new(FAKE_HOME));
+        let home_asked = Arc::new(AtomicBool::new(false));
+        let home_stream_released = Arc::new(AtomicBool::new(false));
         let mut tasks = JoinSet::new();
 
         let sender = Arc::clone(&conn);
+        let sent_home = Arc::clone(&home);
+        let home_wanted = Arc::clone(&home_asked);
+        let released = Arc::clone(&home_stream_released);
         tasks.spawn(async move {
             let heartbeat = ap::MavMessage::HEARTBEAT(ap::HEARTBEAT_DATA {
                 custom_mode: LOITER,
@@ -92,16 +122,24 @@ impl FakeVehicle {
                 ..Default::default()
             });
             let attitude = ap::MavMessage::ATTITUDE(ap::ATTITUDE_DATA::default());
+            let mut announce = config.announces_home;
             loop {
                 let _ = sender.send(&VEHICLE, &heartbeat).await;
                 if config.streams_attitude {
                     let _ = sender.send(&VEHICLE, &attitude).await;
+                }
+                let streaming =
+                    home_wanted.load(Ordering::Relaxed) && released.load(Ordering::Relaxed);
+                if std::mem::take(&mut announce) || (config.has_home && streaming) {
+                    let home = *sent_home.lock().unwrap();
+                    let _ = sender.send(&VEHICLE, &home_message(home)).await;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         });
 
         let log = Arc::clone(&received);
+        let answered_home = Arc::clone(&home);
         tasks.spawn(async move {
             loop {
                 let (header, msg) = match conn.recv().await {
@@ -115,7 +153,22 @@ impl FakeVehicle {
                     name == Ok("WPNAV_SPEED") || (config.simulator && name == Ok("SIM_SPEEDUP"))
                 };
                 if let ap::MavMessage::COMMAND_LONG(command) = &msg
+                    && command.command == ap::MavCmd::MAV_CMD_SET_MESSAGE_INTERVAL
+                    && command.param1 as u32 == ap::HOME_POSITION_DATA::ID
+                {
+                    home_asked.store(true, Ordering::Relaxed);
+                }
+                if let ap::MavMessage::COMMAND_LONG(command) = &msg
                     && command.command == ap::MavCmd::MAV_CMD_REQUEST_MESSAGE
+                    && command.param1 as u32 == ap::HOME_POSITION_DATA::ID
+                    && config.has_home
+                {
+                    let reply = home_message(*answered_home.lock().unwrap());
+                    let _ = conn.send(&VEHICLE, &reply).await;
+                }
+                if let ap::MavMessage::COMMAND_LONG(command) = &msg
+                    && command.command == ap::MavCmd::MAV_CMD_REQUEST_MESSAGE
+                    && command.param1 as u32 == ap::AUTOPILOT_VERSION_DATA::ID
                 {
                     let version = ap::MavMessage::AUTOPILOT_VERSION(ap::AUTOPILOT_VERSION_DATA {
                         // 4.7.1, official release.
@@ -170,7 +223,19 @@ impl FakeVehicle {
         Self {
             _tasks: tasks,
             received,
+            home,
+            home_stream_released,
         }
+    }
+
+    /// Lets home be streamed, if it has been asked for.
+    fn release_home_stream(&self) {
+        self.home_stream_released.store(true, Ordering::Relaxed);
+    }
+
+    /// Moves home without announcing it, as if the announcement were lost.
+    fn move_home_quietly(&self, home: (i32, i32)) {
+        *self.home.lock().unwrap() = home;
     }
 
     fn received(&self) -> Vec<(MavHeader, ap::MavMessage)> {
@@ -190,6 +255,18 @@ impl FakeVehicle {
                 _ => None,
             })
             .collect()
+    }
+
+    /// How many one-off requests for home were received.
+    fn home_requests(&self) -> usize {
+        self.received()
+            .into_iter()
+            .filter(|(_, msg)| {
+                matches!(msg, ap::MavMessage::COMMAND_LONG(c)
+                    if c.command == ap::MavCmd::MAV_CMD_REQUEST_MESSAGE
+                        && c.param1 as u32 == ap::HOME_POSITION_DATA::ID)
+            })
+            .count()
     }
 
     /// Every command received that is not a telemetry request.
@@ -227,6 +304,22 @@ async fn adopted(backend: &MavlinkBackend) -> VehicleState {
         backend.state(None).await.ok()
     })
     .await
+}
+
+/// `(latitude, longitude)` in degE7, in degrees.
+fn degrees((lat, lon): (i32, i32)) -> (f64, f64) {
+    (f64::from(lat) / 1e7, f64::from(lon) / 1e7)
+}
+
+/// Whether two `(latitude, longitude)` pairs in degrees are the same place.
+fn close((a, b): (f64, f64), (c, d): (f64, f64)) -> bool {
+    (a - c).abs() < 1e-6 && (b - d).abs() < 1e-6
+}
+
+/// The backend's home as `(latitude, longitude)` in degrees, once it has one.
+async fn home_deg(backend: &MavlinkBackend) -> Option<(f64, f64)> {
+    let home = backend.state(None).await.ok()?.home?;
+    Some((home.lat_deg, home.lon_deg))
 }
 
 /// Starts a backend with `options`, then a fake vehicle on `port`, and waits
@@ -369,7 +462,7 @@ async fn only_telemetry_that_is_not_already_arriving_is_requested() {
     let (_backend, vehicle) = connected(options(port), port, streaming).await;
 
     wait_for(Duration::from_secs(5), || async {
-        (vehicle.stream_requests().len() >= 4).then_some(())
+        (vehicle.stream_requests().len() >= 5).then_some(())
     })
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -382,16 +475,84 @@ async fn only_telemetry_that_is_not_already_arriving_is_requested() {
         ap::LOCAL_POSITION_NED_DATA::ID,
         ap::SYS_STATUS_DATA::ID,
         ap::GPS_RAW_INT_DATA::ID,
+        ap::HOME_POSITION_DATA::ID,
     ];
     expected.sort_unstable();
     // ATTITUDE is already streaming, so its rate is left as the ground station set it.
     assert_eq!(ids, expected);
+    // Home is asked for once a second, the rest at the configured 4 Hz.
     assert!(
-        requests
-            .iter()
-            .all(|(_, interval_us)| *interval_us == 250_000.0),
+        requests.iter().all(|(id, interval_us)| {
+            let wanted_us = if *id == ap::HOME_POSITION_DATA::ID {
+                1_000_000.0
+            } else {
+                250_000.0
+            };
+            *interval_us == wanted_us
+        }),
         "{requests:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn home_follows_a_move_whose_announcement_was_lost() {
+    let port = free_udp_port();
+    let announcing = FakeConfig {
+        has_home: true,
+        announces_home: true,
+        ..PLAIN
+    };
+    // As with a distance limit, which needs home kept current.
+    let keeping_home = MavlinkOptions {
+        keep_home_current: true,
+        ..options(port)
+    };
+    let (backend, vehicle) = connected(keeping_home, port, announcing).await;
+    let (backend, vehicle) = (&backend, &vehicle);
+
+    // Home arrives before any periodic report, because the stream is held back.
+    let first = wait_for(Duration::from_secs(5), move || home_deg(backend)).await;
+    assert!(close(first, degrees(FAKE_HOME)), "{first:?}");
+    // The stream of home is asked for anyway.
+    wait_for(Duration::from_secs(5), move || async move {
+        let home_stream = (ap::HOME_POSITION_DATA::ID, 1_000_000.0);
+        vehicle
+            .stream_requests()
+            .contains(&home_stream)
+            .then_some(())
+    })
+    .await;
+
+    // Home moves, and the server does not hear the announcement.
+    let moved = (FAKE_HOME.0 + 10_000, FAKE_HOME.1 + 10_000);
+    vehicle.move_home_quietly(moved);
+    vehicle.release_home_stream();
+    wait_for(Duration::from_secs(5), move || async move {
+        let now = home_deg(backend).await?;
+        close(now, degrees(moved)).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn home_is_asked_for_once_whatever_the_telemetry_rate() {
+    let port = free_udp_port();
+    let silent = MavlinkOptions {
+        telemetry_hz: 0.0,
+        ..options(port)
+    };
+    // Home was set before the server was listening, so it is not announced again.
+    let with_home = FakeConfig {
+        has_home: true,
+        ..PLAIN
+    };
+    let (backend, vehicle) = connected(silent, port, with_home).await;
+    let home = wait_for(Duration::from_secs(5), || home_deg(&backend)).await;
+    assert!(close(home, degrees(FAKE_HOME)), "{home:?}");
+    // Many heartbeats later, home has still been asked for only once.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(vehicle.home_requests(), 1);
+    assert_eq!(vehicle.stream_requests(), vec![]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

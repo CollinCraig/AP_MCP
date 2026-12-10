@@ -19,7 +19,7 @@ pub use registry::{SYSTEM_ID_ARG, SkillRegistry, ToolDescriptor};
 pub use safety::{Limits, PROTECTED_PARAMETER_PREFIXES, Safety};
 pub use skill::{SafetyClass, Skill, SkillContext, SkillInfo, SkillOutput};
 pub use state::{
-    Attitude, Battery, FirmwareVersion, GlobalPosition, Gps, Health, LinkInfo, LocalPosition,
-    MissionItem, MoveTarget, Parameter, ReleaseType, StatusMessage, VehicleKind, VehicleState,
-    VehicleSummary,
+    Attitude, Battery, FirmwareVersion, GlobalPosition, Gps, Health, HomePosition, LinkInfo,
+    LocalPosition, MissionItem, MoveTarget, Parameter, ReleaseType, StatusMessage, VehicleKind,
+    VehicleState, VehicleSummary,
 };

@@ -59,9 +59,7 @@ fn restrictions(safety: &Safety) -> String {
         active.push(format!("heights above {max} m are refused"));
     }
     if let Some(max) = limits.max_distance_m {
-        active.push(format!(
-            "positions more than {max} m from the start point are refused"
-        ));
+        active.push(format!("positions more than {max} m from home are refused"));
     }
     if let Some(max) = limits.max_speed_m_s {
         active.push(format!("speeds above {max} m/s are refused"));

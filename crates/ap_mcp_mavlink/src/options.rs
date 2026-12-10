@@ -113,6 +113,11 @@ pub struct MavlinkOptions {
     /// How long a vehicle's answer to "are you a simulator?" is trusted
     /// before it is asked again.
     pub simulator_check_lifetime: Duration,
+    /// Whether the vehicle's home is always asked for once a second, and asked
+    /// for again when it stops arriving, because a distance limit is measured
+    /// from it. Needs a telemetry rate above zero. False unless the server has
+    /// a distance limit.
+    pub keep_home_current: bool,
 }
 
 impl MavlinkOptions {
@@ -134,6 +139,7 @@ impl MavlinkOptions {
             request_attempts: DEFAULT_REQUEST_ATTEMPTS,
             simulators_only: false,
             simulator_check_lifetime: DEFAULT_SIMULATOR_CHECK_LIFETIME,
+            keep_home_current: false,
         }
     }
 

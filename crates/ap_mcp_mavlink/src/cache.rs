@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use ap_mcp_core::{
-    Attitude, BackendError, Battery, FirmwareVersion, GlobalPosition, Gps, Health, LocalPosition,
-    ReleaseType, StatusMessage, VehicleKind, VehicleState, VehicleSummary,
+    Attitude, BackendError, Battery, FirmwareVersion, GlobalPosition, Gps, Health, HomePosition,
+    LocalPosition, ReleaseType, StatusMessage, VehicleKind, VehicleState, VehicleSummary,
 };
 use mavlink::MavHeader;
 
@@ -80,6 +80,7 @@ pub struct StateCache {
     firmware: Option<FirmwareVersion>,
     global: Option<Timed<GlobalPosition>>,
     local: Option<Timed<LocalPosition>>,
+    home: Option<Timed<HomePosition>>,
     attitude: Option<Timed<Attitude>>,
     battery: Option<Timed<Battery>>,
     gps: Option<Timed<Gps>>,
@@ -97,6 +98,7 @@ impl StateCache {
             firmware: None,
             global: None,
             local: None,
+            home: None,
             attitude: None,
             battery: None,
             gps: None,
@@ -168,6 +170,15 @@ impl StateCache {
                 };
                 self.local = Some(Timed::new(position, now));
             }
+            MavMessage::HOME_POSITION(d) => {
+                // ArduPilot only sends this once home is set.
+                let home = HomePosition {
+                    lat_deg: f64::from(d.latitude) / DEG_E7_PER_DEG,
+                    lon_deg: f64::from(d.longitude) / DEG_E7_PER_DEG,
+                    age_s: 0.0,
+                };
+                self.home = Some(Timed::new(home, now));
+            }
             MavMessage::ATTITUDE(d) => {
                 let attitude = Attitude {
                     roll_deg: d.roll.to_degrees(),
@@ -229,6 +240,7 @@ impl StateCache {
             heartbeat_age_s: heartbeat_age.as_secs_f32(),
             global: self.global.as_ref().map(|t| t.aged(now, |v| &mut v.age_s)),
             local: self.local.as_ref().map(|t| t.aged(now, |v| &mut v.age_s)),
+            home: self.home.as_ref().map(|t| t.aged(now, |v| &mut v.age_s)),
             attitude: self
                 .attitude
                 .as_ref()
@@ -316,8 +328,10 @@ impl StateCache {
             last_heartbeat: now,
         });
         if !was_live {
-            // A vehicle that has been away may have come back with other firmware.
+            // A vehicle that has been away may have come back with other firmware,
+            // and after a restart it sets its home again.
             self.firmware = None;
+            self.home = None;
         }
         !was_live
     }
@@ -758,6 +772,32 @@ mod tests {
         let no_fix = ap::GLOBAL_POSITION_INT_DATA::default();
         c.apply(&h, &ap::MavMessage::GLOBAL_POSITION_INT(no_fix), t);
         assert_eq!(c.state(t).unwrap().global, None);
+    }
+
+    #[test]
+    fn home_is_read_and_forgotten_when_the_vehicle_returns() {
+        let t = Instant::now();
+        let mut c = adopted(t);
+        let h = header(1, 1);
+        // No home until the vehicle reports one.
+        assert_eq!(c.state(t).unwrap().home, None);
+
+        let set = ap::HOME_POSITION_DATA {
+            latitude: -353_632_621,
+            longitude: 1_491_652_374,
+            ..Default::default()
+        };
+        c.apply(&h, &ap::MavMessage::HOME_POSITION(set), t);
+        let home = c.state(t + Duration::from_secs(2)).unwrap().home.unwrap();
+        assert!((home.lat_deg - -35.363_262_1).abs() < 1e-9, "{home:?}");
+        assert!((home.lon_deg - 149.165_237_4).abs() < 1e-9, "{home:?}");
+        assert!((home.age_s - 2.0).abs() < 1e-3, "{home:?}");
+
+        // Heard again after a silence: it may have restarted and will set home again.
+        let later = t + LINK_STALE_AFTER + Duration::from_secs(1);
+        let (header, heartbeat) = copter_hb(1, 0);
+        c.apply(&header, &heartbeat, later);
+        assert_eq!(c.state(later).unwrap().home, None);
     }
 
     #[test]
