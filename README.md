@@ -330,8 +330,8 @@ is passed.
   working; a companion may not use 255, the ground station's ID. Start it with `--role gcs` to
   present it as a ground station instead (system ID 254, or 255 with `--source-system 255`).
 - One request for the firmware version (`MAV_CMD_REQUEST_MESSAGE` for `AUTOPILOT_VERSION`) when
-  a vehicle appears, repeated a few times if it goes unanswered, and one for its home
-  (`HOME_POSITION`).
+  a vehicle appears, repeated a few times if it goes unanswered, and, with `--telemetry-hz 0`, one
+  for its home (`HOME_POSITION`).
 - Stream requests (`MAV_CMD_SET_MESSAGE_INTERVAL`, 4 Hz) for position, attitude, battery and GPS
   messages, and home at 1 Hz, but only for those the vehicle is not already sending two seconds
   after it is found.

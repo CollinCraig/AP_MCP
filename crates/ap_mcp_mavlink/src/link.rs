@@ -233,7 +233,9 @@ impl Link {
     }
 
     /// Asks a vehicle once for its home, which arrives as a `HOME_POSITION` if it
-    /// has one. This is for a vehicle whose home was set before it was heard.
+    /// has one. This is for a vehicle whose home was set before it was heard, when
+    /// no telemetry is requested. Otherwise its reply would look like a stream
+    /// that is already arriving, and the stream would not be asked for.
     async fn request_home(&self, system: u8, component: u8) {
         let command = MavMessage::COMMAND_LONG(ap::COMMAND_LONG_DATA {
             target_system: system,
@@ -488,7 +490,7 @@ async fn read_until_error(link: &Link, connection: &Connection) -> MessageReadEr
             {
                 link.request_firmware_version(system, component).await;
             }
-            if asked_for_home.insert(system) {
+            if link.options.telemetry_hz <= 0.0 && asked_for_home.insert(system) {
                 link.request_home(system, component).await;
             }
             if link.options.telemetry_hz > 0.0 {
@@ -497,7 +499,7 @@ async fn read_until_error(link: &Link, connection: &Connection) -> MessageReadEr
                 let check = streams
                     .entry(system)
                     .or_insert_with(|| StreamCheck::new(keep_home_current));
-                let repeat = check.is_keeping_home_current();
+                let repeat = !appeared && check.is_keeping_home_current();
                 let to_request = check.observe(msg.message_id(), appeared, now, delay);
                 if !to_request.is_empty() {
                     if repeat {
@@ -652,9 +654,14 @@ mod tests {
         assert_eq!(check.observe(heartbeat, false, at(15.6), delay), vec![home]);
         assert!(check.observe(heartbeat, false, at(27.0), delay).is_empty());
         assert_eq!(check.observe(heartbeat, false, at(27.7), delay), vec![home]);
+        assert!(check.observe(heartbeat, false, at(51.0), delay).is_empty());
+        assert_eq!(check.observe(heartbeat, false, at(51.8), delay), vec![home]);
+        // The wait stops doubling at 30 s.
+        assert!(check.observe(heartbeat, false, at(81.0), delay).is_empty());
+        assert_eq!(check.observe(heartbeat, false, at(81.9), delay), vec![home]);
         // Once it arrives again, the wait starts again from 3 s.
-        assert!(check.observe(home, false, at(28.0), delay).is_empty());
-        assert_eq!(check.observe(heartbeat, false, at(31.1), delay), vec![home]);
+        assert!(check.observe(home, false, at(82.0), delay).is_empty());
+        assert_eq!(check.observe(heartbeat, false, at(85.1), delay), vec![home]);
     }
 
     #[test]

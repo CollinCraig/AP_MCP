@@ -535,7 +535,7 @@ async fn home_follows_a_move_whose_announcement_was_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn home_is_asked_for_once_whatever_the_telemetry_rate() {
+async fn home_is_asked_for_once_when_no_telemetry_is_requested() {
     let port = free_udp_port();
     let silent = MavlinkOptions {
         telemetry_hz: 0.0,
@@ -553,6 +553,28 @@ async fn home_is_asked_for_once_whatever_the_telemetry_rate() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(vehicle.home_requests(), 1);
     assert_eq!(vehicle.stream_requests(), vec![]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_distance_limit_home_is_streamed_like_other_telemetry() {
+    let port = free_udp_port();
+    // Home was set before the server was listening, and there is no distance limit.
+    let with_home = FakeConfig {
+        has_home: true,
+        ..PLAIN
+    };
+    let (_backend, vehicle) = connected(options(port), port, with_home).await;
+    let vehicle = &vehicle;
+    wait_for(Duration::from_secs(5), move || async move {
+        let home_stream = (ap::HOME_POSITION_DATA::ID, 1_000_000.0);
+        vehicle
+            .stream_requests()
+            .contains(&home_stream)
+            .then_some(())
+    })
+    .await;
+    // The stream request takes the place of the one-off request.
+    assert_eq!(vehicle.home_requests(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
