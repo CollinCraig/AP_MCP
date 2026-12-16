@@ -95,6 +95,18 @@ pub struct LocalPosition {
     pub age_s: f32,
 }
 
+/// The vehicle's home, which heights above home and the distance limit are
+/// measured from.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HomePosition {
+    /// Latitude in degrees.
+    pub lat_deg: f64,
+    /// Longitude in degrees.
+    pub lon_deg: f64,
+    /// Seconds since the vehicle last reported this.
+    pub age_s: f32,
+}
+
 /// Vehicle attitude.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Attitude {
@@ -167,6 +179,8 @@ pub struct VehicleState {
     pub global: Option<GlobalPosition>,
     /// Local position, if known.
     pub local: Option<LocalPosition>,
+    /// Home position, once the vehicle has reported one.
+    pub home: Option<HomePosition>,
     /// Attitude, if known.
     pub attitude: Option<Attitude>,
     /// Battery status, if known.

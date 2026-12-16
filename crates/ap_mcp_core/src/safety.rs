@@ -9,8 +9,7 @@ use crate::{Profile, SkillError, VehicleKind};
 pub struct Limits {
     /// Greatest height above home, in metres.
     pub max_altitude_m: Option<f32>,
-    /// Greatest horizontal distance from where the vehicle's position
-    /// estimate started, in metres.
+    /// Greatest horizontal distance from home, in metres.
     pub max_distance_m: Option<f32>,
     /// Greatest speed, in metres per second.
     pub max_speed_m_s: Option<f32>,
@@ -97,21 +96,21 @@ impl Safety {
         }
     }
 
-    /// Refuses a horizontal distance from the origin that is not a number or
-    /// is over the limit.
+    /// Refuses a horizontal distance from home that is not a number or is
+    /// over the limit.
     pub fn check_distance(&self, tool: &str, distance_m: f32) -> Result<(), SkillError> {
         if !distance_m.is_finite() {
             return Err(refused(
                 tool,
-                "the target's distance from the start point is not a number".to_owned(),
+                "the target's distance from home is not a number".to_owned(),
             ));
         }
         match self.limits.max_distance_m {
             Some(max) if distance_m > max => Err(refused(
                 tool,
                 format!(
-                    "the target is {distance_m:.0} m from the start point, beyond the server's \
-                     distance limit of {max} m"
+                    "the target is {distance_m:.0} m from home, beyond the server's distance \
+                     limit of {max} m"
                 ),
             )),
             _ => Ok(()),

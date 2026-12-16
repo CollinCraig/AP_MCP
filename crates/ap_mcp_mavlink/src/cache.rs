@@ -229,6 +229,7 @@ impl StateCache {
             heartbeat_age_s: heartbeat_age.as_secs_f32(),
             global: self.global.as_ref().map(|t| t.aged(now, |v| &mut v.age_s)),
             local: self.local.as_ref().map(|t| t.aged(now, |v| &mut v.age_s)),
+            home: None,
             attitude: self
                 .attitude
                 .as_ref()

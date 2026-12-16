@@ -93,6 +93,7 @@ impl FakeBackend {
             heartbeat_age_s: 0.0,
             global: None,
             local: None,
+            home: None,
             attitude: None,
             battery: None,
             gps: None,
