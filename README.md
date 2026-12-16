@@ -273,7 +273,7 @@ Run `ap_mcp --help` for the full text. In a host's config, each goes in `args`.
 | `--profile <flight\|readonly>` | `flight` | `readonly` offers only tools that cannot change the vehicle |
 | `--simulators-only` | off | Refuse to change a vehicle that is not a simulator |
 | `--max-altitude-m <m>` | none | Refuse heights above this |
-| `--max-distance-m <m>` | none | Refuse positions further than this from the start point |
+| `--max-distance-m <m>` | none | Refuse positions further than this from home |
 | `--max-speed-m-s <m/s>` | none | Refuse speeds above this |
 | `--autonomous-modes-only` | off | `set_mode` refuses pilot-flown modes |
 | `--protect-parameters` | off | Refuse changes to fence, failsafe, arming-check and similar parameters |
@@ -313,7 +313,7 @@ Each is applied by the server on every call, whatever the assistant was told.
 | `--profile readonly` | Tools that change a vehicle are not listed and cannot be called |
 | `--simulators-only` | Those tools refuse to act on a vehicle that is not a simulator. A simulator is recognised by its `SIM_*` parameters, and is asked again every 30 seconds and whenever it reappears |
 | `--max-altitude-m <m>` | Heights above this are refused, never shortened |
-| `--max-distance-m <m>` | Positions further than this from where the vehicle's position estimate started are refused |
+| `--max-distance-m <m>` | Positions further than this from home are refused, and the limit follows home when it moves. While home is unknown or more than 5 seconds old, `goto`, `move_relative`, `move_velocity` and mission items with a position or loiter radius are refused, and a velocity flight is stopped |
 | `--max-speed-m-s <m/s>` | Speeds above this are refused |
 | `--autonomous-modes-only` | `set_mode` selects only modes the autopilot flies by itself (on a Copter: GUIDED, LOITER, BRAKE, LAND, RTL, SMART_RTL, AUTO) |
 | `--protect-parameters` | Fence, failsafe, arming-check, avoidance and system-ID parameters (`FENCE_*`, `FS_*`, `*_FS_*`, `ARMING_*`, `AFS_*`, `AVOID_*`, `BRD_SAFETY*`, `THR_FAILSAFE`, `DISARM_DELAY`, the `SYSID` parameters) cannot be changed |
@@ -330,11 +330,17 @@ is passed.
   working; a companion may not use 255, the ground station's ID. Start it with `--role gcs` to
   present it as a ground station instead (system ID 254, or 255 with `--source-system 255`).
 - One request for the firmware version (`MAV_CMD_REQUEST_MESSAGE` for `AUTOPILOT_VERSION`) when
-  a vehicle appears, repeated a few times if it goes unanswered.
+  a vehicle appears, repeated a few times if it goes unanswered, and, with `--telemetry-hz 0`, one
+  for its home (`HOME_POSITION`).
 - Stream requests (`MAV_CMD_SET_MESSAGE_INTERVAL`, 4 Hz) for position, attitude, battery and GPS
-  messages, but only for those the vehicle is not already sending two seconds after it is found.
-  Messages a ground station has already set up are left at its rates. On a slow telemetry radio
-  shared with a ground station, use `--telemetry-hz 0` to send no stream requests at all.
+  messages, and home at 1 Hz, but only for those the vehicle is not already sending two seconds
+  after it is found.
+  Messages a ground station has already set up are left at its rates. With `--max-distance-m`,
+  home (`HOME_POSITION`) is the exception: it is always requested, at 1 Hz, and requested again
+  whenever it stops arriving, as after a reboot. On a slow telemetry radio shared with a ground
+  station, use `--telemetry-hz 0` to send no stream requests at all. With `--max-distance-m` as
+  well, something else, such as the ground station, must then keep home arriving, or the moves
+  the limit applies to are refused.
 
 </details>
 
