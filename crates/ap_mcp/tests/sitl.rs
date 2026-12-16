@@ -308,10 +308,11 @@ const POSITION_FIX: Duration = Duration::from_secs(120);
 /// How long a movement tool waits for the simulated vehicle to arrive.
 const MOTION_WAIT: Duration = Duration::from_secs(60);
 
-/// Waits until the vehicle reports both a global and a local position, as
-/// every movement and mission check needs.
+/// Waits until the vehicle reports a global and a local position and its home,
+/// as every movement and mission check needs.
 async fn wait_until_located(client: &RunningService<RoleClient, ()>) {
-    let located = |s: &Value| !s["global"].is_null() && !s["local"].is_null();
+    let located =
+        |s: &Value| !s["global"].is_null() && !s["local"].is_null() && !s["home"].is_null();
     state_where(client, "a position", POSITION_FIX, located).await;
 }
 
@@ -357,6 +358,19 @@ async fn a_position_is_reported_once_the_vehicle_has_one() {
     let global = &result.structured_content.unwrap()["global"];
     let lat_deg = global["lat_deg"].as_f64().unwrap();
     assert!((lat_deg - HOME_LAT_DEG).abs() < 0.001, "{global}");
+
+    // Home is set once the vehicle has a position, and reported where it was set.
+    let has_home = |s: &Value| !s["home"].is_null();
+    let result = state_where(&client, "a home", POSITION_FIX, has_home).await;
+    let home = &result.structured_content.unwrap()["home"];
+    assert!(
+        (home["lat_deg"].as_f64().unwrap() - HOME_LAT_DEG).abs() < 0.001,
+        "{home}"
+    );
+    assert!(
+        (home["lon_deg"].as_f64().unwrap() - HOME_LON_DEG).abs() < 0.001,
+        "{home}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

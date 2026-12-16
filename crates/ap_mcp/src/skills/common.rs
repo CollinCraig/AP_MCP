@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use ap_mcp_core::{
-    GlobalPosition, LocalPosition, SkillContext, SkillError, SkillOutput, VehicleSelector,
-    VehicleState,
+    GlobalPosition, HomePosition, LocalPosition, SkillContext, SkillError, SkillOutput,
+    VehicleSelector, VehicleState,
 };
 use ap_mcp_mavlink::MAX_PARAM_NAME_LEN;
 use schemars::JsonSchema;
@@ -19,6 +19,9 @@ const POLL_PERIOD: Duration = Duration::from_millis(200);
 pub(crate) const SETTLE_WAIT: Duration = Duration::from_secs(5);
 /// A position older than this is too old to check a movement against.
 pub(crate) const MAX_POSITION_AGE_S: f32 = 3.0;
+/// A home older than this is too old to check the distance limit against. The
+/// server asks for home once a second, so this allows for several lost reports.
+pub(crate) const MAX_HOME_AGE_S: f32 = 5.0;
 /// A height counts as reached inside this distance.
 pub(crate) const ALTITUDE_TOLERANCE_M: f32 = 1.0;
 /// The mode in which the vehicle flies the stored mission.
@@ -184,8 +187,56 @@ pub(crate) async fn wait_for_state(
     }
 }
 
+/// Checks a target against the server's distance limit, which is measured
+/// from home. The target is `step_north_m` and `step_east_m` metres north and
+/// east of the latitude and longitude `point`, and `margin_m` (a loiter radius) is added to its distance.
+/// Refused when there is a limit and the vehicle's home is not known or out of date.
+pub(crate) fn check_distance_from_home(
+    ctx: &SkillContext,
+    tool: &str,
+    state: &VehicleState,
+    point: (f64, f64),
+    (step_north_m, step_east_m): (f32, f32),
+    margin_m: f32,
+) -> Result<(), SkillError> {
+    let limited = ctx.safety.limits.max_distance_m.is_some();
+    let (north_m, east_m) = match &state.home {
+        Some(home) if limited && !home_is_current(home) => {
+            return Err(refused(
+                tool,
+                format!(
+                    "the vehicle's home position was last reported {:.0} s ago, so the \
+                     distance limit cannot be checked",
+                    home.age_s
+                ),
+            ));
+        }
+        Some(home) => offset_m((home.lat_deg, home.lon_deg), point),
+        None if limited => {
+            return Err(refused(
+                tool,
+                "the vehicle has not reported its home position yet, so the distance limit \
+                 cannot be checked",
+            ));
+        }
+        // With no limit, only the check that the distance is a number applies.
+        None => (0.0, 0.0),
+    };
+    let distance_m = (north_m + step_north_m).hypot(east_m + step_east_m) + margin_m;
+    ctx.safety.check_distance(tool, distance_m)
+}
+
+/// Whether home is recent enough to check the distance limit against. An age that
+/// is not a number is not.
+pub(crate) fn home_is_current(home: &HomePosition) -> bool {
+    home.age_s <= MAX_HOME_AGE_S
+}
+
 /// Metres north and east from one latitude and longitude to another (flat-earth).
 pub(crate) fn offset_m(from: (f64, f64), to: (f64, f64)) -> (f32, f32) {
+    // Go the short way round when the points are on either side of 180 degrees.
+    let east_deg = (to.1 - from.1 + 180.0).rem_euclid(360.0) - 180.0;
+    let to = (to.0, from.1 + east_deg);
     let north_m = (to.0 - from.0) * METRES_PER_DEGREE;
     let east_m = (to.1 - from.1) * METRES_PER_DEGREE * from.0.to_radians().cos();
     (north_m as f32, east_m as f32)
@@ -197,12 +248,22 @@ pub(crate) mod testing {
     use std::time::Duration;
 
     use ap_mcp_core::{
-        FakeBackend, Limits, Profile, Safety, SkillContext, SkillError, SkillOutput,
+        FakeBackend, GlobalPosition, HomePosition, Limits, Profile, Safety, SkillContext,
+        SkillError, SkillOutput,
     };
     use serde_json::Value;
 
     use crate::param_docs::{ParamDocs, tests::sample};
     use crate::skills::builtin_registry;
+
+    /// A home `south_m` metres south of the given position.
+    pub(crate) fn home_south_of(global: &GlobalPosition, south_m: f32) -> HomePosition {
+        HomePosition {
+            lat_deg: global.lat_deg - f64::from(south_m) / super::METRES_PER_DEGREE,
+            lon_deg: global.lon_deg,
+            age_s: 0.0,
+        }
+    }
 
     /// Every tool, with every optional restriction switched on.
     pub(crate) fn flight() -> Safety {
@@ -277,6 +338,11 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use ap_mcp_core::FakeBackend;
+
+    use super::testing::flight;
     use super::*;
 
     #[test]
@@ -292,5 +358,47 @@ mod tests {
             north.abs() < 0.01 && (east - 90.8).abs() < 0.1,
             "{north} {east}"
         );
+    }
+
+    #[test]
+    fn offsets_go_the_short_way_across_180_degrees() {
+        // 0.002 degrees of longitude apart on the equator, about 223 m.
+        let (west, east) = ((0.0, 179.999), (0.0, -179.999));
+        let (north_m, east_m) = offset_m(west, east);
+        assert!(
+            north_m.abs() < 0.01 && (east_m - 222.6).abs() < 0.1,
+            "{north_m} {east_m}"
+        );
+        let (north_m, east_m) = offset_m(east, west);
+        assert!(
+            north_m.abs() < 0.01 && (east_m + 222.6).abs() < 0.1,
+            "{north_m} {east_m}"
+        );
+        // A longitude that is not a number still gives a distance that is not one.
+        assert!(offset_m(west, (0.0, f64::NAN)).1.is_nan());
+    }
+
+    #[test]
+    fn the_distance_from_home_is_measured_the_short_way_across_180_degrees() {
+        let ctx = SkillContext {
+            backend: Arc::new(FakeBackend::new()),
+            safety: flight(),
+            motion_wait: Duration::ZERO,
+        };
+        let mut state = FakeBackend::default_state();
+        state.home = Some(HomePosition {
+            lat_deg: 0.0,
+            lon_deg: 179.999,
+            age_s: 0.0,
+        });
+        // About 167 m from home across 180 degrees, inside the 200 m limit.
+        let across = (0.0, -179.9995);
+        assert!(check_distance_from_home(&ctx, "goto", &state, across, (0.0, 0.0), 0.0).is_ok());
+        // About 223 m from home across 180 degrees, beyond it.
+        let beyond = (0.0, -179.999);
+        let refusal = check_distance_from_home(&ctx, "goto", &state, beyond, (0.0, 0.0), 0.0)
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("223 m from home"), "{refusal}");
     }
 }
